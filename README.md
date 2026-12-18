@@ -1,6 +1,10 @@
 # jasp-sdk
 
-Idiomatic Python analysis SDK, implicit DAG CAS caching, `neo-v2` results builder, `pytest` testing plugin, and interactive developer session attacher for the NEO JASP orchestrator.
+Idiomatic Python analysis SDK, column-projection DAG CAS caching, `neo-v2` results builder, `pytest` testing plugin, and interactive developer session attacher for the NEO JASP orchestrator.
+
+- **New to `jasp-sdk`?** Start with the **[10-Minute Python SDK Quickstart](docs/QUICKSTART.md)** (complete analysis, plotting, testing & live-attach walkthrough).
+- **Plotting:** Companion package [`RensDofferhoff/jasp-graphs`](https://github.com/RensDofferhoff/jasp-graphs) ([Plotting Guide](https://github.com/RensDofferhoff/jasp-graphs/blob/main/docs/PLOTTING_GUIDE.md)).
+- **Bayesian Core:** Pure-Rust [`jasp-stats/jaspBayesCore`](https://github.com/jasp-stats/jaspBayesCore) (`jaspbayes_rs`).
 
 ## Install
 
