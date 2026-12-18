@@ -1,0 +1,33 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "jasp-sdk"
+version = "0.1.0"
+description = "Idiomatic Python runner SDK, implicit DAG CAS caching, and neo-v2 results builder for NEO JASP."
+requires-python = ">=3.12"
+dependencies = [
+    "blake3>=1.0",
+    "msgspec>=0.18",
+    "numpy>=1.26",
+    "polars>=1.15",
+    "pyarrow>=18.0",
+    "pydantic>=2.9",
+    "pynng>=0.8",
+    "zstandard>=0.23",
+]
+
+[project.scripts]
+jasp-dev = "jasp.dev:cli_main"
+jasp-check = "jasp.testing:check_cli_main"
+jasp-test-headless = "jasp.headless:cli_main"
+
+[project.entry-points."pytest11"]
+jasp = "jasp._pytest_plugin"
+
+[project.urls]
+Repository = "https://github.com/RensDofferhoff/jasp-sdk"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/jasp"]
