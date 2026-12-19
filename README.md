@@ -3,8 +3,21 @@
 Idiomatic Python analysis SDK, column-projection DAG CAS caching, `neo-v2` results builder, `pytest` testing plugin, and interactive developer session attacher for the NEO JASP orchestrator.
 
 - **New to `jasp-sdk`?** Start with the **[10-Minute Python SDK Quickstart](docs/QUICKSTART.md)** (complete analysis, plotting, testing & live-attach walkthrough).
+- **For coding agents & contributors:** See [`AGENTS.md`](AGENTS.md) for SDK invariants, step-caching granularity rules, and verification commands.
 - **Plotting:** Companion package [`RensDofferhoff/jasp-graphs`](https://github.com/RensDofferhoff/jasp-graphs) ([Plotting Guide](https://github.com/RensDofferhoff/jasp-graphs/blob/main/docs/PLOTTING_GUIDE.md)).
 - **Bayesian Core:** Pure-Rust [`jasp-stats/jaspBayesCore`](https://github.com/jasp-stats/jaspBayesCore) (`jaspbayes_rs`).
+
+## Step Caching & Granularity (CAS)
+
+`@jasp.step(cache="auto")` does **not** track coarse UI containers or option-tree layout — it content-addresses each individual function call by `BLAKE3(function, arguments)` (persisting results to `LocalDiskCas` when `cache="always"` or when `cache="auto"` takes `>= 15 ms`).
+
+- **Call order is not in the cache key**, and upstream step outputs passed into downstream steps propagate in O(1) via `STEP_REF:` without re-hashing the object.
+- **Caching granularity is controlled purely by where you place the `@jasp.step` boundary.**
+- **Loop outside the step for independent items** (e.g. per-variable tables/EMMs in a selected-variables box, or per-tab plots in a tabbed Plot Builder):
+  - Put shared upstream work (like fitting a model) in one `@jasp.step`, then loop *outside* a per-item `@jasp.step(fit, item, ...)` for each variable/tab.
+  - Reordering or removing items hits 100% cache on untouched items; adding or editing one item recomputes only that item.
+  - Pass a per-item column projection (`data.select(item_cols)`) instead of the full dataset so unrelated column edits don't invalidate unaffected items, and keep UI-only metadata (like tab title/index `"Plot 1"`/`"Plot 2"`) out of the step arguments so deleting an earlier tab doesn't bust later tabs' keys.
+  - Avoid passing the entire `opts` model or a full list/tab array into a single monolithic `@jasp.step` that loops internally — changing any element of that list would invalidate the whole step.
 
 ## Install
 

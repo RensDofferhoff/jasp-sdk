@@ -206,6 +206,33 @@ MODULE = jasp.JaspModule(
 )
 ```
 
+### Controlling Cache Granularity: Loop Outside `@jasp.step`
+
+`@jasp.step` caches each individual call by `BLAKE3(function, arguments)` with **no call-order index in the key** and **O(1) `STEP_REF:` tracking** for upstream step outputs. You choose which computations cache together vs. independently simply by where you place the `@jasp.step` boundary:
+
+```python
+@jasp.step(cache="auto")
+def fit_shared_model(view: jasp.DatasetView, outcome: str, predictors: tuple[str, ...]):
+    ...  # cached once as a shared upstream unit
+
+@jasp.step(cache="auto")
+def compute_item_emm(fit, var: str, sd_factor: float):
+    ...  # keyed by (STEP_REF(fit), var, sd_factor) — order-independent!
+
+@jasp.analysis("MyAnalysis")
+def my_analysis(data: jasp.Dataset, opts: MyOptions) -> jasp.Report:
+    fit = fit_shared_model(data.select([opts.outcome, *opts.predictors]), opts.outcome, tuple(opts.predictors))
+
+    # Loop OUTSIDE the step so reordering/removing/adding selected variables
+    # or editing one Plot Builder tab never recomputes untouched items:
+    results = [compute_item_emm(fit, v, opts.sd_factor) for v in opts.selected_variables]
+    ...
+```
+
+- **Selected variables / contrasts:** Reordering `[A, B]` → `[B, A]` or removing `B` hits 100% cache on untouched items; adding `C` computes only `C`.
+- **Multi-tab UIs (e.g. Plot Builder):** Loop over `opts.plot_tabs` outside a per-tab `@jasp.step(data.select(tab_cols), tab_spec)` — editing Tab 2 never recomputes Tab 1, and stripping UI-only fields (like auto-numbered `"Plot 1"`/`"Plot 2"` tab titles) keeps later tabs cached even if an earlier tab is deleted.
+- **Avoid monolithic steps:** Do **not** pass the entire `opts` object or a whole list/tab array into one `@jasp.step` that loops internally, or changing any single element will invalidate the whole step.
+
 ---
 
 ## 4. How Plotting Works (`jasp-graphs` + `@jasp/results-ui`)
