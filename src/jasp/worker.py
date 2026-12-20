@@ -608,9 +608,79 @@ def run_worker(
 
     stop_requested = threading.Event()
     pipe_closed = threading.Event()
+    worker_exiting = threading.Event()
     executing = threading.Event()
     active_cancel_lock = threading.Lock()
     active_cancel_ref: list[threading.Event | None] = [None]
+
+    def _cancel_active_work() -> None:
+        with active_cancel_lock:
+            if active_cancel_ref[0] is not None:
+                active_cancel_ref[0].set()
+
+    # On POSIX (especially macOS, which lacks Linux PR_SET_PDEATHSIG and Windows Job Objects),
+    # watch the spawning orchestrator PID when provisioned so even a worker busy inside native
+    # C/Rust code cannot survive as an orphan if `jasp-orchestrator` crashes or is SIGKILLed.
+    if not is_dev and hasattr(os, "getppid"):
+        raw_ppid = os.environ.get("JASP_ORCH_PARENT_PID", "").strip()
+        try:
+            expected_ppid = int(raw_ppid) if raw_ppid else 0
+        except ValueError:
+            expected_ppid = 0
+        if expected_ppid > 1 and os.getppid() == expected_ppid:
+
+            def _watch_parent_death() -> None:
+                parent_dead = False
+                if sys.platform == "darwin":
+                    try:
+                        import select
+
+                        kq = select.kqueue()
+                        try:
+                            changelist: list[Any] = [
+                                select.kevent(
+                                    expected_ppid,
+                                    filter=select.KQ_FILTER_PROC,
+                                    flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                                    fflags=select.KQ_NOTE_EXIT,
+                                )
+                            ]
+                            while not worker_exiting.is_set():
+                                fired = kq.control(changelist, 1, 0.5)
+                                changelist = []  # already registered
+                                if fired or os.getppid() != expected_ppid:
+                                    parent_dead = True
+                                    break
+                        finally:
+                            kq.close()
+                    except Exception:
+                        # Seatbelt or OS denied kqueue(EVFILT_PROC); fall back to getppid() poll.
+                        pass
+                if not parent_dead:
+                    while not worker_exiting.is_set():
+                        if os.getppid() != expected_ppid:
+                            parent_dead = True
+                            break
+                        worker_exiting.wait(timeout=0.5)
+                if parent_dead and not worker_exiting.is_set():
+                    print(
+                        f"{log_prefix} parent orchestrator (pid={expected_ppid}) died; aborting and exiting",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    pipe_closed.set()
+                    stop_requested.set()
+                    _cancel_active_work()
+                    # Give cooperative cancellation a short grace window; if stuck in native
+                    # code (e.g. long C++/Rust FFI call), hard-exit so we never become an orphan.
+                    if not worker_exiting.wait(timeout=2.0):
+                        os._exit(1)
+
+            threading.Thread(
+                target=_watch_parent_death,
+                name="jasp-parent-watchdog",
+                daemon=True,
+            ).start()
 
     prev_sigint: Any = None
     prev_sigterm: Any = None
@@ -664,6 +734,7 @@ def run_worker(
 
             def _on_pipe_remove(_pipe: Any) -> None:
                 pipe_closed.set()
+                _cancel_active_work()
 
             sock.add_post_pipe_remove_cb(_on_pipe_remove)
 
@@ -814,6 +885,8 @@ def run_worker(
                                 break
                             except Exception:
                                 continue
+                        if pipe_closed.is_set() or stop_requested.is_set():
+                            cancel_event.set()
 
                     sock.recv_timeout = 50
                     with active_cancel_lock:
@@ -851,6 +924,10 @@ def run_worker(
                         with active_cancel_lock:
                             active_cancel_ref[0] = None
                         sock.recv_timeout = 250
+
+                    if pipe_closed.is_set():
+                        print(f"{log_prefix} orchestrator pipe closed during work_id={work_id}; exiting", flush=True)
+                        break
 
                     if cancel_event.is_set() and status != "aborted":
                         status = "aborted"
@@ -910,6 +987,7 @@ def run_worker(
                 except Exception:
                     pass
     finally:
+        worker_exiting.set()
         if installed_signals and threading.current_thread() is threading.main_thread():
             if prev_sigint is not None:
                 signal.signal(signal.SIGINT, prev_sigint)

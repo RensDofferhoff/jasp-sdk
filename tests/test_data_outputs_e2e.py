@@ -185,9 +185,13 @@ def test_python_worker_real_orchestrator_data_outputs_e2e(tmp_path: Path) -> Non
         worker_thread.start()
         assert registered.wait(timeout=10.0), "Python worker failed to register"
 
-        # Frontend handshake
+        # Frontend handshake (include auto-generated IPC frontend auth token if present)
+        fe_tok_path = Path(f"{fe_sock}.token")
+        hello_msg: dict[str, Any] = {"v": 1, "id": "h1", "type": "hello", "client_id": "py-e2e"}
+        if fe_tok_path.is_file():
+            hello_msg["token"] = fe_tok_path.read_text(encoding="utf-8").strip()
         with pynng.Req0(dial=fe_url, send_timeout=5000, recv_timeout=5000) as req:
-            req.send(pack_frame({"v": 1, "id": "h1", "type": "hello", "client_id": "py-e2e"}))
+            req.send(pack_frame(hello_msg))
             welcome, _ = unpack_frame(req.recv())
         session_id = welcome["session_id"]
         ch_url = welcome["channel_url"]
