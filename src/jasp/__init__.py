@@ -13,6 +13,7 @@ from .data import (
     factor_levels,
     slug_node_id,
 )
+from .formula import eval_formula, parse_formula_num, raw_formula_str
 from .module import JaspModule, discover_modules
 from .results import (
     ArtifactNode,
@@ -138,9 +139,12 @@ __all__ = [
     "discover_modules",
     "discover_worker_url",
     "encode_value",
+    "eval_formula",
     "factor_codes",
     "factor_levels",
+    "parse_formula_num",
     "progress",
+    "raw_formula_str",
     "run_analysis",
     "slug_node_id",
     "step",
