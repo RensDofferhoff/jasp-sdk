@@ -13,6 +13,17 @@ from .data import (
     factor_levels,
     slug_node_id,
 )
+from .custom_plots import (
+    CustomPlotRecipeSpec,
+    PlotParam,
+    PlotRecipeDefinition,
+    PlotRenderContext,
+    matplotlib_render_helper,
+    plot_param,
+    plot_recipe,
+    render_saved_plot_recipe,
+    rgba_array_to_png,
+)
 from .formula import eval_formula, parse_formula_num, raw_formula_str
 from .module import JaspModule, discover_modules
 from .results import (
@@ -94,6 +105,7 @@ __all__ = [
     "CommittedDataOutputs",
     "CommittedDatasetOutput",
     "CustomPlotNode",
+    "CustomPlotRecipeSpec",
     "Dataset",
     "DatasetFingerprints",
     "DatasetOutputNode",
@@ -109,6 +121,9 @@ __all__ = [
     "OutputPreviewTable",
     "PlotEditPatch",
     "PlotNode",
+    "PlotParam",
+    "PlotRecipeDefinition",
+    "PlotRenderContext",
     "ProgressBar",
     "ProgressEvent",
     "ReferenceLine",
@@ -142,9 +157,14 @@ __all__ = [
     "eval_formula",
     "factor_codes",
     "factor_levels",
+    "matplotlib_render_helper",
     "parse_formula_num",
+    "plot_param",
+    "plot_recipe",
     "progress",
     "raw_formula_str",
+    "render_saved_plot_recipe",
+    "rgba_array_to_png",
     "run_analysis",
     "slug_node_id",
     "step",

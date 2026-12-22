@@ -11,10 +11,16 @@ from pathlib import Path
 import re
 import sys
 import tempfile
-from typing import Annotated, Any, Iterator, Literal, Mapping, Sequence, Union
+from typing import Annotated, Any, Callable, Iterator, Literal, Mapping, Sequence, Union
 
 from pydantic import BaseModel, ConfigDict, Discriminator, Field, Tag
 
+from .custom_plots import (
+    CustomPlotRecipeSpec,
+    PlotRecipeDefinition,
+    get_registered_plot_recipe,
+    persist_and_render_initial_recipe,
+)
 from .data import slug_node_id
 
 NodeStatus = Literal["pending", "running", "complete", "error"]
@@ -282,9 +288,12 @@ class CustomPlotNode(BaseModel):
     caption: str | None = None
     status: NodeStatus = "complete"
     error: NodeError | None = None
+    format: str = "svg"
     defaultWidth: int = 480
     defaultHeight: int = 320
+    defaultDpi: int | None = None
     asset: str
+    recipe: CustomPlotRecipeSpec | None = None
     recipeKey: str | None = None
     editable: bool = False
 
@@ -872,24 +881,87 @@ class Report:
         id: str,
         title: str,
         *,
-        asset: str,
+        asset: str | None = None,
+        recipe: str | Callable[..., Any] | PlotRecipeDefinition | None = None,
+        args: Mapping[str, Any] | None = None,
+        data: Mapping[str, Any] | None = None,
+        format: str | None = None,
+        resizable: bool | None = None,
+        lock_aspect_ratio: bool | None = None,
         recipe_key: str | None = None,
-        editable: bool = False,
+        editable: bool | None = None,
         caption: str | None = None,
         width: int = 480,
         height: int = 320,
+        dpi: int | None = None,
+        output_dir: str | Path | None = None,
     ) -> CustomPlotNode:
-        """Add an escape-hatch custom plot (pre-rendered SVG/PNG + optional CAS recipeKey)."""
+        """Add a generalized custom plot node (`format`: `'svg'`, `'png'`, or future viewer kind).
+
+        Preferred usage (declarative recipe, zero closures):
+            `report.custom_plot("sem", "Path Diagram", recipe="sem_path", args={...}, data={"df": df})`
+        Or static pre-rendered asset fallback:
+            `report.custom_plot("logo", "Diagram", asset="plots/foo.svg", format="svg")`
+        """
+        recipe_spec: CustomPlotRecipeSpec | None = None
+        resolved_fmt: str
+        resolved_asset: str
+        resolved_dpi: int | None = int(dpi) if dpi is not None else None
+        resolved_key = recipe_key
+
+        if recipe is not None:
+            if isinstance(recipe, PlotRecipeDefinition):
+                defn = recipe
+            elif callable(recipe):
+                defn = getattr(recipe, "__jasp_plot_recipe__", None)
+                if not isinstance(defn, PlotRecipeDefinition):
+                    raise TypeError(
+                        "Callable passed to `recipe=` must be decorated with `@jasp.plot_recipe(...)`."
+                    )
+            else:
+                defn = get_registered_plot_recipe(str(recipe))
+                if defn is None:
+                    raise KeyError(
+                        f"Plot recipe '{recipe}' is not registered (decorate it with @jasp.plot_recipe('{recipe}'))."
+                    )
+            out_dir = self._resolve_staging_dir(output_dir)
+            resolved_fmt, resolved_asset, resolved_dpi, recipe_spec = persist_and_render_initial_recipe(
+                defn,
+                output_dir=out_dir,
+                args=args,
+                data=data,
+                format_override=format,
+                width=width,
+                height=height,
+                dpi=dpi,
+                resizable=resizable,
+                lock_aspect_ratio=lock_aspect_ratio,
+            )
+            resolved_key = recipe_spec.key
+            eff_editable = True if editable is None else bool(editable)
+        else:
+            if not asset:
+                raise ValueError("report.custom_plot() requires either `recipe=` or `asset=`.")
+            resolved_asset = str(asset)
+            if format:
+                resolved_fmt = str(format).strip().lower()
+            else:
+                resolved_fmt = "png" if resolved_asset.lower().endswith(".png") else "svg"
+            eff_editable = bool(editable)
+
         node = CustomPlotNode(
             id=id,
             title=title,
             caption=caption,
             status="complete",
-            defaultWidth=width,
-            defaultHeight=height,
-            asset=asset,
-            recipeKey=recipe_key,
-            editable=editable,
+            format=resolved_fmt,
+            defaultWidth=int(width),
+            defaultHeight=int(height),
+            defaultDpi=resolved_dpi,
+            asset=resolved_asset,
+            recipe=recipe_spec,
+            recipeKey=resolved_key,
+            editable=eff_editable,
         )
         return self._upsert(node)  # type: ignore[return-value]
 

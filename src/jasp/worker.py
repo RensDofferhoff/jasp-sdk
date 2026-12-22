@@ -29,6 +29,7 @@ import polars as pl
 from pydantic import ValidationError
 
 from jasp.cache import LocalDiskCas
+from jasp.custom_plots import render_saved_plot_recipe
 from jasp.data import Dataset
 from jasp.module import JaspModule, discover_modules
 from jasp.results import CalloutNode, NodeError, ResultDocument
@@ -421,6 +422,82 @@ def _execute_work_item_with_stats(
         )
 
 
+def execute_plot_render_item(
+    work: dict[str, Any],
+    modules: dict[str, JaspModule],
+) -> tuple[str, dict[str, Any], str]:
+    """Execute one orchestrator `kind: 'plot_render'` work envelope and return `(status, payload_dict, mod_ver)`."""
+    payload = work.get("payload") or {}
+    mod_name = str(payload.get("module") or "")
+    req_ver = str(payload.get("module_version") or "")
+    node_id = str(payload.get("node_id") or "")
+    recipe_name = str(payload.get("recipe") or "")
+    recipe_key = str(payload.get("recipe_key") or "")
+    args_ref = str(payload.get("args_ref") or "")
+    raw_data_refs = payload.get("data_refs")
+    data_refs = (
+        {str(k): str(v) for k, v in raw_data_refs.items()}
+        if isinstance(raw_data_refs, dict)
+        else None
+    )
+    fmt = str(payload.get("format") or "svg").strip().lower()
+    width = max(64, int(payload.get("width") or 480))
+    height = max(64, int(payload.get("height") or 320))
+    dpi = max(72, int(payload.get("dpi") or 96))
+    theme = payload.get("theme") if isinstance(payload.get("theme"), dict) else None
+    params = payload.get("params") if isinstance(payload.get("params"), dict) else None
+    output_dir_str = str(work.get("output_dir") or "")
+
+    mod = modules.get(mod_name)
+    if mod is None:
+        return (
+            "fatalError",
+            {"node_id": node_id, "error": f"Python module '{mod_name}' is not loaded in this worker."},
+            req_ver,
+        )
+    if not output_dir_str:
+        return (
+            "fatalError",
+            {"node_id": node_id, "error": "plot_render work missing output_dir."},
+            mod.version,
+        )
+
+    try:
+        recipe_def = mod.get_plot_recipe(recipe_name)
+        asset_rel, _hit = render_saved_plot_recipe(
+            recipe_def,
+            output_dir=Path(output_dir_str),
+            recipe_key=recipe_key,
+            args_ref=args_ref,
+            data_refs=data_refs,
+            format=fmt,
+            width=width,
+            height=height,
+            dpi=dpi,
+            theme=theme,
+            params=params,
+        )
+        return (
+            "complete",
+            {
+                "node_id": node_id,
+                "asset": asset_rel,
+                "format": fmt,
+                "width": width,
+                "height": height,
+                "dpi": dpi,
+            },
+            mod.version,
+        )
+    except Exception as exc:
+        traceback.print_exc(file=sys.stderr)
+        return (
+            "fatalError",
+            {"node_id": node_id, "error": f"{type(exc).__name__}: {exc}"},
+            mod.version,
+        )
+
+
 def execute_work_item(
     work: dict[str, Any],
     modules: dict[str, JaspModule],
@@ -805,6 +882,39 @@ def run_worker(
                     revision = work.get("revision", 0)
                     session_id = str(work.get("session_id") or "")
                     reply_to = work.get("id")
+                    work_kind = str(work.get("kind") or "analysis_ng")
+
+                    if work_kind == "plot_render":
+                        recipe_name = str((work.get("payload") or {}).get("recipe") or "?")
+                        t0 = time.perf_counter()
+                        status, pr_payload, mod_ver = execute_plot_render_item(work, all_modules)
+                        terminal_pr: dict[str, Any] = {
+                            "v": 1,
+                            "id": next_id("py-pr"),
+                            "reply_to": reply_to,
+                            "session_id": session_id,
+                            "type": "result",
+                            "work_id": work_id,
+                            "revision": revision,
+                            "status": status,
+                            "kind": "plot_render",
+                            "module_version": mod_ver,
+                            "payload": pr_payload,
+                        }
+                        if status != "complete" and pr_payload.get("error"):
+                            terminal_pr["message"] = str(pr_payload["error"])
+                        try:
+                            send_envelope(terminal_pr)
+                        except Exception as exc:
+                            print(f"{log_prefix} failed to send plot_render result ({exc}); exiting", flush=True)
+                            break
+                        dt_ms = (time.perf_counter() - t0) * 1000.0
+                        print(
+                            f"{log_prefix} -> plot_render work_id={work_id} recipe={recipe_name} status={status} ({dt_ms:.1f} ms)",
+                            flush=True,
+                        )
+                        continue
+
                     analysis_name = str((work.get("payload") or {}).get("analysis") or "?")
 
                     print(
