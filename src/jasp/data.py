@@ -15,6 +15,7 @@ import pyarrow.ipc as pa_ipc
 from pydantic import BaseModel, Field, PrivateAttr
 
 _VIEW_CAST_SUFFIXES = ("_scale", "_nominal", "_ordinal")
+_VALID_VIEW_CASTS = frozenset({"scale", "nominal", "ordinal"})
 _TOKEN_PREFIX = "jasp_enc_hex_"
 _TOKEN_SUFFIX = "_end"
 _TOKEN_RE = re.compile(r"^jasp_enc_hex_((?:[0-9a-f]{2})+)_end$")
@@ -380,6 +381,7 @@ class DatasetFingerprints(BaseModel):
     filter_hash: str = ""
     col_hashes: dict[str, str] = Field(default_factory=dict)
     column_aliases: dict[str, str] = Field(default_factory=dict)
+    cast_aliases: dict[str, dict[str, str]] = Field(default_factory=dict)
     token_to_display: dict[str, str] = Field(default_factory=dict)
     base_row_column: str | None = None
     # Populated for `av2` / `ds2` manifest views: physical field name -> `.arrow` blob path & internal col name.
@@ -521,6 +523,7 @@ class DatasetFingerprints(BaseModel):
         alias: dict[str, str] = {}
         token_aliases: dict[str, str] = {}
         display_aliases: dict[str, str] = {}
+        cast_aliases: dict[str, dict[str, str]] = {}
         token_to_display: dict[str, str] = {tok: disp for tok, disp in token_map.items() if disp}
         column_paths: dict[str, str] = {}
         column_blob_cols: dict[str, str] = {}
@@ -537,23 +540,38 @@ class DatasetFingerprints(BaseModel):
             ordered_fields.append(phys)
             alias[phys] = phys
 
+            raw_cast = entry.get("as")
+            cast_as = (
+                str(raw_cast)
+                if isinstance(raw_cast, str) and raw_cast in _VALID_VIEW_CASTS
+                else None
+            )
+            if cast_as is None:
+                for suffix in _VIEW_CAST_SUFFIXES:
+                    if phys.endswith(suffix):
+                        cast_as = suffix[1:]
+                        break
+
             tok = entry.get("token")
-            if isinstance(tok, str) and tok:
-                disp = token_map.get(tok)
+            base_tok: str | None = tok if isinstance(tok, str) and tok else None
+            if base_tok is None:
+                for suffix in _VIEW_CAST_SUFFIXES:
+                    if phys.endswith(suffix):
+                        cand = phys[: -len(suffix)]
+                        if not token_map or cand in token_map:
+                            base_tok = cand
+                        break
+
+            if base_tok is not None:
+                disp = token_map.get(base_tok)
                 if disp:
                     display_aliases.setdefault(disp, phys)
                     token_to_display[phys] = disp
-                token_aliases.setdefault(tok, phys)
-            elif token_map:
-                for suffix in _VIEW_CAST_SUFFIXES:
-                    if phys.endswith(suffix):
-                        t = phys[: -len(suffix)]
-                        disp = token_map.get(t)
-                        if disp:
-                            display_aliases.setdefault(disp, phys)
-                            token_to_display[phys] = disp
-                        token_aliases.setdefault(t, phys)
-                        break
+                    if cast_as is not None:
+                        cast_aliases.setdefault(disp, {}).setdefault(cast_as, phys)
+                token_aliases.setdefault(base_tok, phys)
+                if cast_as is not None:
+                    cast_aliases.setdefault(base_tok, {})[cast_as] = phys
 
         for tok, phys in token_aliases.items():
             alias.setdefault(tok, phys)
@@ -609,6 +627,7 @@ class DatasetFingerprints(BaseModel):
             filter_hash=filter_hash,
             col_hashes=col_hashes,
             column_aliases=alias,
+            cast_aliases=cast_aliases,
             token_to_display=token_to_display,
             base_row_column=base_row_col,
             column_paths=column_paths,
@@ -738,6 +757,22 @@ class DatasetFingerprints(BaseModel):
 
     def resolve_physical(self, column: str) -> str:
         return self.column_aliases.get(column, column)
+
+    def resolve_cast(self, column: str, cast: str) -> str:
+        """Return the pre-cast `av2` field for `(column, cast)` when bare `column` would resolve elsewhere.
+
+        When the view has only one cast for `column` (or `column` already resolves to `cast`),
+        returns `column` unchanged so bare cross-option references (e.g. `modelTerms`) stay aligned.
+        """
+        if not column or cast not in _VALID_VIEW_CASTS:
+            return column
+        casts = self.cast_aliases.get(column)
+        if not casts:
+            return column
+        target = casts.get(cast)
+        if not target or self.resolve_physical(column) == target:
+            return column
+        return target
 
     def _get_token_regex(self) -> re.Pattern[str] | None:
         if not self._token_regex_ready:
@@ -955,6 +990,10 @@ class DatasetView:
     def display_name(self, column: str) -> str:
         """Map a column storage token to its human-readable display name."""
         return self._fingerprints.display_name(column)
+
+    def resolve_cast(self, column: str, cast: str) -> str:
+        """Resolve `(column, cast)` to its materialized `av2` cast field when disambiguation is needed."""
+        return self._fingerprints.resolve_cast(column, cast)
 
     def decode_text(self, text: str) -> str:
         """Decode any known D11 column tokens embedded in `text`."""
@@ -1187,6 +1226,10 @@ class Dataset:
     def display_name(self, column: str) -> str:
         """Map a column storage token to its human-readable display name."""
         return self._fingerprints.display_name(column)
+
+    def resolve_cast(self, column: str, cast: str) -> str:
+        """Resolve `(column, cast)` to its materialized `av2` cast field when disambiguation is needed."""
+        return self._fingerprints.resolve_cast(column, cast)
 
     def decode_text(self, text: str) -> str:
         """Decode any known D11 column tokens embedded in `text`."""

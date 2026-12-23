@@ -731,6 +731,112 @@ def _extract_option_limit_overrides(options: Any) -> set[str]:
     return set()
 
 
+_VALID_VIEW_CASTS = frozenset({"scale", "nominal", "ordinal"})
+
+
+def _extract_view_cast(type_entry: Any, component_idx: int = 0) -> str:
+    """Extract a valid view cast string (`scale` / `nominal` / `ordinal`) from a QML `types` entry."""
+    if isinstance(type_entry, str):
+        return type_entry if type_entry in _VALID_VIEW_CASTS else ""
+    if isinstance(type_entry, list) and 0 <= component_idx < len(type_entry):
+        item = type_entry[component_idx]
+        if isinstance(item, str) and item in _VALID_VIEW_CASTS:
+            return item
+    return ""
+
+
+def _resolve_view_casts_in_options(
+    options: Mapping[str, Any],
+    datasets: Sequence[Dataset],
+) -> dict[str, Any]:
+    """Disambiguate QML `{value, types}` variable wrappers against materialized `av2` cast columns.
+
+    Mirrors `Desktop/analysis/analysis.cpp` (`ViewStapleCollector`) and `jaspRunner/R/runner.R`
+    (`convert_variable_node`) without mutating the caller's dict: when an `av2` view materializes
+    multiple casts for the same column (e.g. `<tok>_ordinal` and `<tok>_scale`), a `{value, types}`
+    slot requesting `scale` resolves directly to `<tok>_scale` (`Float64` from `data_runner`).
+    Single-cast columns stay bare so cross-option bare references (`modelTerms`, etc.) stay aligned.
+    """
+    if not datasets or not any(ds._fingerprints.cast_aliases for ds in datasets):
+        return dict(options)
+
+    def _resolve_name(name: str, type_entry: Any, comp_idx: int) -> str:
+        if not name:
+            return name
+        cast = _extract_view_cast(type_entry, comp_idx)
+        if not cast:
+            return name
+        for ds in datasets:
+            resolved = ds.resolve_cast(name, cast)
+            if resolved != name:
+                return resolved
+        return name
+
+    def _rewrite_elem(elem: Any, type_entry: Any) -> Any:
+        if isinstance(elem, str):
+            return _resolve_name(elem, type_entry, 0)
+        if isinstance(elem, list) and elem and all(isinstance(x, str) for x in elem):
+            return [_resolve_name(c, type_entry, j) for j, c in enumerate(elem)]
+        return _walk(elem)
+
+    def _rewrite_variable_node(node: Mapping[str, Any]) -> dict[str, Any]:
+        out = dict(node)
+        raw_opt_key = node.get("optionKey")
+        option_key = raw_opt_key if isinstance(raw_opt_key, str) and raw_opt_key else ""
+        keep_original = bool(option_key) and len(node) > 3  # SEM model-node shape
+
+        values = node.get("value")
+        types = node.get("types")
+
+        if isinstance(values, str):
+            t_entry = types[0] if (isinstance(types, list) and types) else types
+            out["value"] = _resolve_name(values, t_entry, 0)
+        elif isinstance(values, list):
+            new_vals: list[Any] = []
+            for i, elem in enumerate(values):
+                if isinstance(types, list):
+                    t_entry = types[i] if i < len(types) else None
+                elif isinstance(types, str):
+                    t_entry = types
+                else:
+                    t_entry = None
+
+                if option_key and not keep_original and isinstance(elem, Mapping) and option_key in elem:
+                    new_elem = {
+                        k: (_rewrite_elem(v, t_entry) if k == option_key else _walk(v))
+                        for k, v in elem.items()
+                    }
+                    new_vals.append(new_elem)
+                else:
+                    new_vals.append(_rewrite_elem(elem, t_entry))
+            out["value"] = new_vals
+
+        if keep_original and isinstance(out.get("columns"), list):
+            cols_val = out["columns"]
+            out["columns"] = [
+                _resolve_name(
+                    cn,
+                    types[k] if (isinstance(types, list) and k < len(types)) else (types if isinstance(types, str) else None),
+                    0,
+                )
+                if isinstance(cn, str)
+                else cn
+                for k, cn in enumerate(cols_val)
+            ]
+        return out
+
+    def _walk(obj: Any) -> Any:
+        if isinstance(obj, Mapping):
+            if "value" in obj and "types" in obj:
+                return _rewrite_variable_node(obj)
+            return {k: _walk(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [_walk(x) for x in obj]
+        return obj
+
+    return {k: _walk(v) for k, v in options.items()}
+
+
 def run_analysis(
     analysis_fn: Callable[..., Report],
     data: Dataset | Mapping[str, Dataset] | None,
@@ -763,10 +869,6 @@ def run_analysis(
     else:
         input_mode, opt_model = _inspect_analysis_signature(analysis_fn)
 
-    opts_obj: Any = options
-    if isinstance(options, dict) and opt_model is not None:
-        opts_obj = opt_model.model_validate(options)
-
     primary_dataset: Dataset | None = None
     slot_datasets: dict[str, Dataset] = {}
     if input_mode == "none":
@@ -791,6 +893,15 @@ def run_analysis(
 
     all_datasets = list(slot_datasets.values())
     merged_tokens = _merge_token_maps(all_datasets)
+
+    raw_options: Any = (
+        _resolve_view_casts_in_options(options, all_datasets)
+        if isinstance(options, Mapping) and all_datasets
+        else options
+    )
+    opts_obj: Any = raw_options
+    if isinstance(raw_options, dict) and opt_model is not None:
+        opts_obj = opt_model.model_validate(raw_options)
 
     decoded_on_progress: Callable[[ProgressEvent], None] | None = on_progress
     if on_progress is not None and merged_tokens:
