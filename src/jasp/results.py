@@ -851,12 +851,18 @@ def _build_jasp_field_metadata(
     labels: Mapping[Any, str] | None = None,
     description: str | None = None,
     empty_values: Sequence[str] | None = None,
+    extra_metadata: Mapping[str, str] | None = None,
 ) -> dict[bytes, bytes]:
     if measure_type not in ("scale", "ordinal", "nominal"):
         raise ValueError(
             f"Invalid column_type {measure_type!r}; expected 'scale', 'ordinal', or 'nominal'"
         )
-    meta: dict[bytes, bytes] = {b"jasp:type": measure_type.encode("utf-8")}
+    meta: dict[bytes, bytes] = {}
+    if extra_metadata:
+        for k, v in extra_metadata.items():
+            if isinstance(k, str) and isinstance(v, str) and k:
+                meta[k.encode("utf-8")] = v.encode("utf-8")
+    meta[b"jasp:type"] = measure_type.encode("utf-8")
     if levels is not None:
         meta[b"jasp:levels"] = json.dumps([str(lv) for lv in levels]).encode("utf-8")
     if labels is not None:
@@ -1276,6 +1282,7 @@ class Report:
         labels: Mapping[Any, str] | None = None,
         description: str | None = None,
         empty_values: Sequence[str] | None = None,
+        metadata: Mapping[str, str] | None = None,
         on_collision: CollisionPolicy = "disambiguate",
         commit: OutputCommitMode = "auto",
         show_card: bool = True,
@@ -1377,6 +1384,7 @@ class Report:
             labels=labels,
             description=description,
             empty_values=empty_values,
+            extra_metadata=metadata,
         )
 
         staging_col = "value"
@@ -1553,6 +1561,7 @@ class Report:
         labels: Mapping[str, Mapping[Any, str]] | None = None,
         column_descriptions: Mapping[str, str] | None = None,
         empty_values: Mapping[str, Sequence[str]] | None = None,
+        column_metadata: Mapping[str, Mapping[str, str]] | None = None,
         commit: OutputCommitMode = "auto",
         show_card: bool = True,
         preview_rows: int = 5,
@@ -1605,6 +1614,7 @@ class Report:
         col_names: list[str] = []
 
         for idx, col_name in enumerate(raw_tbl.column_names):
+            src_field = raw_tbl.schema.field(idx)
             arr, inferred_levels = _normalize_arrow_array(raw_tbl.column(idx))
             ctype: MeasureType = (
                 column_types[col_name]
@@ -1616,12 +1626,21 @@ class Report:
                 if (levels is not None and col_name in levels)
                 else inferred_levels
             )
+            extra_meta: dict[str, str] = {}
+            if src_field.metadata:
+                for mk, mv in src_field.metadata.items():
+                    k_str = mk.decode("utf-8", errors="replace")
+                    if k_str.startswith("jasp:"):
+                        extra_meta[k_str] = mv.decode("utf-8", errors="replace")
+            if column_metadata and col_name in column_metadata:
+                extra_meta.update(column_metadata[col_name])
             fmeta = _build_jasp_field_metadata(
                 measure_type=ctype,
                 levels=eff_levels,
                 labels=labels.get(col_name) if labels else None,
                 description=column_descriptions.get(col_name) if column_descriptions else None,
                 empty_values=empty_values.get(col_name) if empty_values else None,
+                extra_metadata=extra_meta or None,
             )
             norm_fields.append(pa.field(col_name, arr.type, metadata=fmeta))
             norm_arrays.append(arr)

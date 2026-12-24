@@ -85,6 +85,8 @@ class ColumnMeta:
 def _default_measure_for_data_type(data_type: str, *, ordered_dict: bool = False) -> str:
     if data_type == "categorical":
         return "ordinal" if ordered_dict else "nominal"
+    if data_type == "time":
+        return "ordinal"
     if data_type in ("boolean", "text"):
         return "nominal"
     return "scale"
