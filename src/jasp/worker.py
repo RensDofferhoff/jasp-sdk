@@ -219,7 +219,7 @@ def _resolve_datasets_from_work(work: dict[str, Any]) -> dict[str, Dataset]:
         # Do NOT pass `view_id` as `filter_hash`: `view_id` hashes the entire requested
         # column list, so removing/adding another dependent variable mints a new `view_id`
         # even when untouched columns and the active row filter are identical. Row/filter
-        # identity is carried directly by the `av2` manifest's `row_mask_hash` (and `__base_row`).
+        # identity is carried directly by the `jasp-table-v3` manifest's `view.row_mask_hash`.
         ds = Dataset(Path(path_str), dataset_id=ds_id)
         by_path_key[key] = ds
         return ds
@@ -366,7 +366,7 @@ def _execute_work_item_with_stats(
             first_ds = next(iter(resolved_datasets.values()), None)
             if first_ds is None:
                 # Empty dataset fallback when a dataset-bound form runs before data is loaded.
-                empty_path = scratch_dir / "_empty.arrow"
+                empty_path = scratch_dir / "_empty.json"
                 first_ds = Dataset.from_polars(pl.DataFrame(), empty_path, dataset_id="empty")
                 resolved_datasets = {first_ds.dataset_id: first_ds}
             run_data = first_ds
@@ -624,7 +624,7 @@ def run_worker(
         "python_version": ".".join(str(x) for x in sys.version_info[:3]),
         "sdk_version": _sdk_version(),
         "interactive": _is_interactive(),
-        "view_formats": ["av2"],
+        "view_formats": ["jasp-table-v3"],
         "result_schemas": ["neo-v2"],
     }
     ide = _detect_ide()

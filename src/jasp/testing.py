@@ -17,15 +17,13 @@ import tempfile
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 import polars as pl
-import pyarrow as pa
-import pyarrow.ipc as pa_ipc
 from pydantic import BaseModel
 
 from .cache import StepCache
-from .data import Dataset
+from .data import Dataset, resolve_column_levels, write_table_manifest_v3
 from .module import JaspModule
 from .results import (
     ColumnOutputNode,
@@ -62,8 +60,10 @@ class TestRunResult:
     partials: list[ResultDocument] = field(default_factory=list)
     progress_events: list[ProgressEvent] = field(default_factory=list)
     data_outputs: dict[str, Any] | None = None
-    output_column_tables: dict[str, pa.Table] = field(default_factory=dict)
-    output_dataset_tables: dict[str, pa.Table] = field(default_factory=dict)
+    output_column_tables: dict[str, pl.DataFrame] = field(default_factory=dict)
+    output_dataset_tables: dict[str, pl.DataFrame] = field(default_factory=dict)
+    output_column_descriptors: dict[str, dict[str, Any]] = field(default_factory=dict)
+    output_dataset_descriptors: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
 
     def _by_id(self) -> dict[str, ResultNode]:
         return {n.id: n for n in _iter_nodes(self.document.nodes)}
@@ -102,17 +102,17 @@ class TestRunResult:
             raise KeyError(
                 f"Output column '{key}' not declared (available: {list(self.output_column_tables.keys())})"
             )
-        tbl = self.output_column_tables[key]
-        col_name = "value" if "value" in tbl.column_names else tbl.column_names[-1]
-        return pl.from_arrow(tbl.column(col_name))  # type: ignore[return-value]
+        df = self.output_column_tables[key]
+        col_name = "value" if "value" in df.columns else df.columns[-1]
+        return df.get_column(col_name)
 
     def output_column_frame(self, key: str) -> pl.DataFrame:
-        """Return the full staged DataFrame (including `__row_id` if sparse) for declared column output `key`."""
+        """Return the full staged Polars DataFrame (including `__row_id` if sparse) for declared column output `key`."""
         if key not in self.output_column_tables:
             raise KeyError(
                 f"Output column '{key}' not declared (available: {list(self.output_column_tables.keys())})"
             )
-        return pl.from_arrow(self.output_column_tables[key])  # type: ignore[return-value]
+        return self.output_column_tables[key]
 
     def output_dataset(self, key: str) -> pl.DataFrame:
         """Return the staged `pl.DataFrame` for declared dataset output `key`."""
@@ -120,7 +120,29 @@ class TestRunResult:
             raise KeyError(
                 f"Output dataset '{key}' not declared (available: {list(self.output_dataset_tables.keys())})"
             )
-        return pl.from_arrow(self.output_dataset_tables[key])  # type: ignore[return-value]
+        return self.output_dataset_tables[key]
+
+    def output_column_descriptor(self, key: str) -> dict[str, Any]:
+        """Return the structured `jasp-table-v3` `ColumnDescriptor` emitted for column output `key`."""
+        if key not in self.output_column_descriptors:
+            raise KeyError(
+                f"Output column descriptor '{key}' not found (available: {list(self.output_column_descriptors.keys())})"
+            )
+        return self.output_column_descriptors[key]
+
+    def output_dataset_descriptor_map(self, key: str) -> dict[str, dict[str, Any]]:
+        """Return `{col_name: ColumnDescriptor}` for dataset output `key`."""
+        if key not in self.output_dataset_descriptors:
+            raise KeyError(
+                f"Output dataset descriptors '{key}' not found (available: {list(self.output_dataset_descriptors.keys())})"
+            )
+        return {
+            str(d.get("name") or d.get("display_name")): d
+            for d in self.output_dataset_descriptors[key]
+        }
+
+
+_write_table_manifest_v3 = write_table_manifest_v3
 
 
 def make_dataset(
@@ -129,25 +151,57 @@ def make_dataset(
     *,
     dataset_id: str = "test-ds",
     filter_hash: str = "",
+    column_types: Mapping[str, str] | None = None,
+    column_data_types: Mapping[str, str] | None = None,
+    column_formats: Mapping[str, Mapping[str, Any]] | None = None,
+    column_metadata: Mapping[str, Mapping[str, str]] | None = None,
+    levels: Mapping[str, Sequence[str]] | None = None,
+    labels: Mapping[str, Mapping[Any, str]] | None = None,
+    descriptions: Mapping[str, str] | None = None,
+    empty_values: Mapping[str, Sequence[str]] | None = None,
+    kind: Literal["dataset", "view"] = "dataset",
+    row_ids: Sequence[int] | None = None,
+    base_rows: int | None = None,
+    base_row_rev: int | None = None,
 ) -> Dataset:
-    """Coerce a Dataset, Polars DataFrame, column dict, or CSV/Arrow path into a `jasp.Dataset`."""
+    """Coerce a Dataset, Polars DataFrame, column dict, or CSV/manifest path into a `jasp-table-v3` `jasp.Dataset`."""
     if isinstance(data, Dataset):
         return data
     if isinstance(data, (str, Path)):
         p = Path(data)
-        if p.suffix.lower() in {".arrow", ".ipc", ".feather"}:
+        if p.suffix.lower() == ".json":
             return Dataset(p, dataset_id=dataset_id, filter_hash=filter_hash)
-        if p.suffix.lower() == ".tsv":
+        if p.suffix.lower() in {".arrow", ".ipc", ".feather"}:
+            df = pl.read_ipc(p)
+        elif p.suffix.lower() == ".tsv":
             df = pl.read_csv(p, separator="\t")
         else:
             df = pl.read_csv(p)
-        return Dataset.from_polars(df, dest_path, dataset_id=dataset_id, filter_hash=filter_hash)
-    if isinstance(data, pl.DataFrame):
-        return Dataset.from_polars(data, dest_path, dataset_id=dataset_id, filter_hash=filter_hash)
-    if isinstance(data, Mapping):
+    elif isinstance(data, pl.DataFrame):
+        df = data
+    elif isinstance(data, Mapping):
         df = pl.DataFrame(dict(data))
-        return Dataset.from_polars(df, dest_path, dataset_id=dataset_id, filter_hash=filter_hash)
-    raise TypeError(f"Unsupported dataset input type: {type(data).__name__}")
+    else:
+        raise TypeError(f"Unsupported dataset input type: {type(data).__name__}")
+
+    manifest_path, _ = write_table_manifest_v3(
+        df,
+        dest_path,
+        dataset_id=dataset_id,
+        kind=kind,
+        column_types=column_types,
+        column_data_types=column_data_types,
+        column_formats=column_formats,
+        column_metadata=column_metadata,
+        levels=levels,
+        labels=labels,
+        descriptions=descriptions,
+        empty_values=empty_values,
+        row_ids=row_ids,
+        base_rows=base_rows,
+        base_row_rev=base_row_rev,
+    )
+    return Dataset(manifest_path, dataset_id=dataset_id, filter_hash=filter_hash)
 
 
 def assert_valid_document(doc: ResultDocument) -> ResultDocument:
@@ -309,8 +363,17 @@ def make_encoded_dataset(
     dest_dir: str | Path,
     *,
     dataset_id: str = "test-ds",
+    column_types: Mapping[str, str] | None = None,
+    column_data_types: Mapping[str, str] | None = None,
+    column_formats: Mapping[str, Mapping[str, Any]] | None = None,
+    column_metadata: Mapping[str, Mapping[str, str]] | None = None,
+    levels: Mapping[str, Sequence[str]] | None = None,
+    descriptions: Mapping[str, str] | None = None,
+    row_ids: Sequence[int] | None = None,
+    base_rows: int | None = None,
+    base_row_rev: int | None = None,
 ) -> tuple[Dataset, dict[str, str]]:
-    """Build a realistic `av2` clumped-blob manifest with D11 `jasp_enc_hex_*` tokens.
+    """Build a realistic `jasp-table-v3` `kind="view"` manifest with D11 `jasp_enc_hex_*_end` tokens.
 
     Returns `(dataset, display_to_token)` so tests can exercise the exact production D11
     encode/decode boundary without needing a running orchestrator.
@@ -327,72 +390,22 @@ def make_encoded_dataset(
     else:
         raise TypeError(f"make_encoded_dataset expects DataFrame/Mapping/CSV path, got {type(data).__name__}")
 
-    tbl = df.to_arrow()
-    blob_fields: list[pa.Field] = []
-    blob_arrays: list[pa.Array] = []
-    columns_meta: list[dict[str, Any]] = []
-    token_map: dict[str, str] = {}
-    display_to_token: dict[str, str] = {}
-
-    cols_dir = out_dir / "cols"
-    rows_dir = out_dir / "rows"
-    cols_dir.mkdir(parents=True, exist_ok=True)
-    rows_dir.mkdir(parents=True, exist_ok=True)
-    blob_path = cols_dir / "g_0.arrow"
-    row_path = rows_dir / "r_0.arrow"
-
-    for idx, name in enumerate(tbl.column_names):
-        col = tbl.column(idx).combine_chunks()
-        tok = _d11_encode_name(name)
-        token_map[tok] = name
-        display_to_token[name] = tok
-        if pa.types.is_string(col.type) or pa.types.is_large_string(col.type) or pa.types.is_string_view(col.type):
-            col = col.cast(pa.utf8()).dictionary_encode()
-            level = "nominal"
-        elif pa.types.is_dictionary(col.type):
-            level = "nominal"
-        else:
-            level = "scale"
-        blob_col = f"c{idx}"
-        blob_fields.append(pa.field(blob_col, col.type))
-        blob_arrays.append(col)
-        columns_meta.append(
-            {
-                "field": f"{tok}_{level}",
-                "token": tok,
-                "as": level,
-                "path": str(blob_path),
-                "blob_col": blob_col,
-            }
-        )
-
-    blob_schema = pa.schema(blob_fields)
-    with pa.OSFile(str(blob_path), "wb") as sink:
-        with pa_ipc.new_file(sink, blob_schema) as writer:
-            writer.write_table(pa.Table.from_arrays(blob_arrays, schema=blob_schema))
-
-    row_arr = pa.array(list(range(df.height)), type=pa.int32())
-    row_schema = pa.schema([pa.field("__base_row", pa.int32())])
-    with pa.OSFile(str(row_path), "wb") as sink:
-        with pa_ipc.new_file(sink, row_schema) as writer:
-            writer.write_table(pa.Table.from_arrays([row_arr], schema=row_schema))
-
-    manifest_path = out_dir / f"{dataset_id}_av2.json"
-    manifest_path.write_text(
-        json.dumps(
-            {
-                "format_version": "av2",
-                "view_id": f"v-{dataset_id}",
-                "base_revision": 0,
-                "dataset_id": dataset_id,
-                "rows": df.height,
-                "base_row_column": "__base_row",
-                "base_row_path": str(row_path),
-                "token_map": token_map,
-                "columns": columns_meta,
-            }
-        ),
-        encoding="utf-8",
+    manifest_path, display_to_token = write_table_manifest_v3(
+        df,
+        out_dir / f"{dataset_id}_v3.json",
+        dataset_id=dataset_id,
+        kind="view",
+        column_types=column_types,
+        column_data_types=column_data_types,
+        column_formats=column_formats,
+        column_metadata=column_metadata,
+        levels=levels,
+        descriptions=descriptions,
+        encode_d11=True,
+        strings_as_dictionary=True,
+        row_ids=row_ids,
+        base_rows=base_rows,
+        base_row_rev=base_row_rev,
     )
     return Dataset(manifest_path, dataset_id=dataset_id), display_to_token
 
@@ -590,22 +603,53 @@ def check_cli_main(argv: list[str] | None = None) -> int:
 def _load_staged_outputs(
     data_outputs: dict[str, Any] | None,
     output_dir: Path | None,
-) -> tuple[dict[str, pa.Table], dict[str, pa.Table]]:
-    col_tables: dict[str, pa.Table] = {}
-    ds_tables: dict[str, pa.Table] = {}
+) -> tuple[
+    dict[str, pl.DataFrame],
+    dict[str, pl.DataFrame],
+    dict[str, dict[str, Any]],
+    dict[str, list[dict[str, Any]]],
+]:
+    col_tables: dict[str, pl.DataFrame] = {}
+    ds_tables: dict[str, pl.DataFrame] = {}
+    col_descs: dict[str, dict[str, Any]] = {}
+    ds_descs: dict[str, list[dict[str, Any]]] = {}
     if not data_outputs or output_dir is None:
-        return col_tables, ds_tables
+        return col_tables, ds_tables, col_descs, ds_descs
+
     for spec in data_outputs.get("columns") or []:
+        key = str(spec["output_key"])
+        desc = spec.get("column")
+        if isinstance(desc, dict):
+            col_descs[key] = desc
         p = output_dir / spec["staging_path"]
         if p.is_file():
-            with pa.memory_map(str(p), "r") as src:
-                col_tables[spec["output_key"]] = pa_ipc.open_file(src).read_all()
+            df = pl.read_ipc(p)
+            staging_col = str(spec.get("staging_column") or "value")
+            if isinstance(desc, dict) and staging_col in df.columns:
+                lvls = resolve_column_levels(desc, output_dir, allow_absolute=False)
+                if lvls:
+                    df = df.with_columns(pl.col(staging_col).cast(pl.Enum(lvls)))
+            col_tables[key] = df
+
     for spec in data_outputs.get("datasets") or []:
+        key = str(spec["output_key"])
+        descs = [d for d in (spec.get("columns") or []) if isinstance(d, dict)]
+        ds_descs[key] = descs
         p = output_dir / spec["staging_path"]
         if p.is_file():
-            with pa.memory_map(str(p), "r") as src:
-                ds_tables[spec["output_key"]] = pa_ipc.open_file(src).read_all()
-    return col_tables, ds_tables
+            df = pl.read_ipc(p)
+            enum_casts: list[pl.Expr] = []
+            for d in descs:
+                cname = d.get("name")
+                if isinstance(cname, str) and cname in df.columns:
+                    lvls = resolve_column_levels(d, output_dir, allow_absolute=False)
+                    if lvls:
+                        enum_casts.append(pl.col(cname).cast(pl.Enum(lvls)))
+            if enum_casts:
+                df = df.with_columns(enum_casts)
+            ds_tables[key] = df
+
+    return col_tables, ds_tables, col_descs, ds_descs
 
 
 def run(
@@ -636,8 +680,8 @@ def run(
     - 1-input: `data=df | dict[col, values] | Dataset | path`
     - N-input: `data={"left": df1, "right": df2}` (slot name -> table/Dataset)
 
-    Pass `encoded=True` to materialize real `av2` clumped-blob manifest(s) with D11
-    `jasp_enc_hex_*` column tokens and assert that zero encoded tokens leak into the output.
+    Pass `encoded=True` to materialize real `jasp-table-v3` `kind="view"` manifest(s) with D11
+    `jasp_enc_hex_*_end` column tokens and assert that zero encoded tokens leak into the output.
     """
     partials: list[ResultDocument] = []
     progress_events: list[ProgressEvent] = []
@@ -664,14 +708,14 @@ def run(
                 if encoded and not isinstance(slot_table, Dataset):
                     slot_ds, d2t = make_encoded_dataset(
                         slot_table,
-                        work_dir / f"{slot_ds_id}_av2",
+                        work_dir / f"{slot_ds_id}_v3",
                         dataset_id=slot_ds_id,
                     )
                     combined_display_to_token.update(d2t)
                 else:
                     slot_ds = make_dataset(
                         slot_table,
-                        work_dir / f"{slot_ds_id}_{idx}.arrow",
+                        work_dir / f"{slot_ds_id}_{idx}.json",
                         dataset_id=slot_ds_id,
                         filter_hash=filter_hash,
                     )
@@ -687,7 +731,7 @@ def run(
         elif encoded and not isinstance(data, Dataset):
             ds, display_to_token = make_encoded_dataset(
                 data,
-                work_dir / f"{dataset_id}_av2",
+                work_dir / f"{dataset_id}_v3",
                 dataset_id=dataset_id,
             )
             if isinstance(options, BaseModel):
@@ -698,7 +742,7 @@ def run(
         else:
             run_data = make_dataset(
                 data,
-                work_dir / f"{dataset_id}.arrow",
+                work_dir / f"{dataset_id}.json",
                 dataset_id=dataset_id,
                 filter_hash=filter_hash,
             )
@@ -719,7 +763,9 @@ def run(
         doc = assert_valid_document(out.document) if validate else out.document
         if encoded and validate:
             assert_no_leaked_tokens(doc)
-        col_tables, ds_tables = _load_staged_outputs(out.data_outputs, out.output_dir or results_dir)
+        col_tables, ds_tables, col_descs, ds_descs = _load_staged_outputs(
+            out.data_outputs, out.output_dir or results_dir
+        )
         return TestRunResult(
             document=doc,
             used_keys=out.used_keys,
@@ -729,6 +775,8 @@ def run(
             data_outputs=out.data_outputs,
             output_column_tables=col_tables,
             output_dataset_tables=ds_tables,
+            output_column_descriptors=col_descs,
+            output_dataset_descriptors=ds_descs,
         )
 
     if tmp_path is not None:

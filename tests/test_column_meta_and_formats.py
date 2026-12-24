@@ -1,4 +1,4 @@
-"""Unit tests for three-axis ColumnMeta, native Arrow/Polars type preservation, and ColumnFormatSpec."""
+"""Unit tests for three-axis ColumnMeta, native Polars type preservation, and ColumnFormatSpec on `jasp-table-v3`."""
 
 from __future__ import annotations
 
@@ -8,12 +8,18 @@ import json
 from pathlib import Path
 
 import polars as pl
-import pyarrow as pa
-import pyarrow.ipc as pa_ipc
 import pytest
 
-import jasp
-from jasp import ColumnFormatSpec, ColumnMeta, Dataset, Report, TableColumn, factor_codes, factor_levels
+from jasp import (
+    ColumnFormatSpec,
+    ColumnMeta,
+    Dataset,
+    Report,
+    TableColumn,
+    factor_codes,
+    factor_levels,
+    write_table_manifest_v3,
+)
 from jasp.results import Column
 from jasp.testing import assert_valid_document
 
@@ -22,166 +28,87 @@ def _d11_token(display_name: str) -> str:
     return "jasp_enc_hex_" + display_name.encode("utf-8").hex() + "_end"
 
 
-def _write_all_10_types_arrow(path: Path) -> dict[str, str]:
-    """Write an Arrow IPC file covering all 10 physical NEO Arrow types + full jasp:* metadata."""
-    tokens = {
-        "Amount (EUR)": _d11_token("Amount (EUR)"),
-        "Count": _d11_token("Count"),
-        "Ratio": _d11_token("Ratio"),
-        "Order Date": _d11_token("Order Date"),
-        "Event Time": _d11_token("Event Time"),
-        "Clock": _d11_token("Clock"),
-        "Elapsed": _d11_token("Elapsed"),
-        "Active": _d11_token("Active"),
-        "Tier": _d11_token("Tier"),
-        "Notes": _d11_token("Notes"),
-    }
+def _write_all_10_types_manifest(manifest_path: Path) -> dict[str, str]:
+    """Write a `jasp-table-v3` dataset manifest covering all 10 physical Arrow types + full metadata."""
+    df = pl.DataFrame(
+        {
+            "Amount (EUR)": pl.Series(
+                [decimal.Decimal("12.500000"), decimal.Decimal("99.950000"), None],
+                dtype=pl.Decimal(38, 6),
+            ),
+            "Count": pl.Series([10, 25, 42], dtype=pl.Int64),
+            "Ratio": pl.Series([0.125, 0.5, 0.875], dtype=pl.Float64),
+            "Order Date": pl.Series(
+                [datetime.date(2026, 1, 15), datetime.date(2026, 2, 1), datetime.date(2026, 3, 20)],
+                dtype=pl.Date,
+            ),
+            "Event Time": pl.Series(
+                [
+                    datetime.datetime(2026, 1, 15, 10, 30, tzinfo=datetime.timezone.utc),
+                    datetime.datetime(2026, 2, 1, 14, 0, tzinfo=datetime.timezone.utc),
+                    datetime.datetime(2026, 3, 20, 9, 15, tzinfo=datetime.timezone.utc),
+                ],
+                dtype=pl.Datetime("us", "Europe/Amsterdam"),
+            ),
+            "Clock": pl.Series(
+                [datetime.time(8, 15, 0), datetime.time(12, 30, 0), datetime.time(17, 45, 30)],
+                dtype=pl.Time,
+            ),
+            "Elapsed": pl.Series(
+                [
+                    datetime.timedelta(hours=2, minutes=30),
+                    datetime.timedelta(minutes=45),
+                    datetime.timedelta(hours=1),
+                ],
+                dtype=pl.Duration("us"),
+            ),
+            "Active": pl.Series([True, False, True], dtype=pl.Boolean),
+            "Tier": pl.Series(
+                ["Bronze", "Gold", "Silver"],
+                dtype=pl.Enum(["Gold", "Silver", "Bronze"]),
+            ),
+            "Notes": pl.Series(["first note", "second note", None], dtype=pl.String),
+        }
+    )
 
-    fields = [
-        pa.field(
-            tokens["Amount (EUR)"],
-            pa.decimal128(38, 6),
-            metadata={
-                "jasp:display_name": "Amount (EUR)",
-                "jasp:measure": "scale",
-                "jasp:semantic": "currency",
-                "jasp:currency_code": "eur",
-                "jasp:decimals": "2",
-            },
-        ),
-        pa.field(
-            tokens["Count"],
-            pa.int64(),
-            metadata={
-                "jasp:display_name": "Count",
-                "jasp:type": "scale",
-                "jasp:semantic": "unit",
-                "jasp:unit": "items",
-            },
-        ),
-        pa.field(
-            tokens["Ratio"],
-            pa.float64(),
-            metadata={
-                "jasp:display_name": "Ratio",
-                "jasp:type": "scale",
-                "jasp:semantic": "percent",
-                "jasp:decimals": "1",
-            },
-        ),
-        pa.field(
-            tokens["Order Date"],
-            pa.date32(),
-            metadata={
-                "jasp:display_name": "Order Date",
-                "jasp:measure": "scale",
-                "jasp:date_format": "iso",
-            },
-        ),
-        pa.field(
-            tokens["Event Time"],
-            pa.timestamp("us", tz="Europe/Amsterdam"),
-            metadata={
-                "jasp:display_name": "Event Time",
-                "jasp:type": "scale",
-                "jasp:timezone": "Europe/Amsterdam",
-                "jasp:date_format": "%Y-%m-%d %H:%M",
-            },
-        ),
-        pa.field(
-            tokens["Clock"],
-            pa.time64("us"),
-            metadata={
-                "jasp:display_name": "Clock",
-                "jasp:type": "scale",
-            },
-        ),
-        pa.field(
-            tokens["Elapsed"],
-            pa.duration("us"),
-            metadata={
-                "jasp:display_name": "Elapsed",
-                "jasp:type": "scale",
-                "jasp:duration_unit": "h",
-            },
-        ),
-        pa.field(
-            tokens["Active"],
-            pa.bool_(),
-            metadata={
-                "jasp:display_name": "Active",
-                "jasp:type": "nominal",
-            },
-        ),
-        pa.field(
-            tokens["Tier"],
-            pa.dictionary(pa.int32(), pa.utf8(), ordered=True),
-            metadata={
-                "jasp:display_name": "Tier",
-                "jasp:type": "ordinal",
-            },
-        ),
-        pa.field(
-            tokens["Notes"],
-            pa.utf8(),
-            metadata={
-                "jasp:display_name": "Notes",
-                "jasp:type": "nominal",
-                "jasp:semantic": "general",
-            },
-        ),
-    ]
-    schema = pa.schema(fields)
-    arrays = [
-        pa.array(
-            [decimal.Decimal("12.500000"), decimal.Decimal("99.950000"), None],
-            type=pa.decimal128(38, 6),
-        ),
-        pa.array([10, 25, 42], type=pa.int64()),
-        pa.array([0.125, 0.5, 0.875], type=pa.float64()),
-        pa.array(
-            [datetime.date(2026, 1, 15), datetime.date(2026, 2, 1), datetime.date(2026, 3, 20)],
-            type=pa.date32(),
-        ),
-        pa.array(
-            [
-                datetime.datetime(2026, 1, 15, 10, 30, tzinfo=datetime.timezone.utc),
-                datetime.datetime(2026, 2, 1, 14, 0, tzinfo=datetime.timezone.utc),
-                datetime.datetime(2026, 3, 20, 9, 15, tzinfo=datetime.timezone.utc),
-            ],
-            type=pa.timestamp("us", tz="Europe/Amsterdam"),
-        ),
-        pa.array(
-            [datetime.time(8, 15, 0), datetime.time(12, 30, 0), datetime.time(17, 45, 30)],
-            type=pa.time64("us"),
-        ),
-        pa.array(
-            [
-                datetime.timedelta(hours=2, minutes=30),
-                datetime.timedelta(minutes=45),
-                datetime.timedelta(hours=1),
-            ],
-            type=pa.duration("us"),
-        ),
-        pa.array([True, False, True], type=pa.bool_()),
-        pa.DictionaryArray.from_arrays(
-            pa.array([2, 0, 1], type=pa.int32()),
-            pa.array(["Gold", "Silver", "Bronze"], type=pa.utf8()),
-            ordered=True,
-        ),
-        pa.array(["first note", "second note", None], type=pa.utf8()),
-    ]
-    tbl = pa.Table.from_arrays(arrays, schema=schema)
-    with pa.OSFile(str(path), "wb") as sink:
-        with pa_ipc.new_file(sink, schema) as writer:
-            writer.write_table(tbl)
-    return tokens
+    _, display_to_token = write_table_manifest_v3(
+        df,
+        manifest_path,
+        dataset_id="ds-all10",
+        kind="dataset",
+        encode_d11=True,
+        column_types={
+            "Amount (EUR)": "scale",
+            "Count": "scale",
+            "Ratio": "scale",
+            "Order Date": "scale",
+            "Event Time": "scale",
+            "Clock": "scale",
+            "Elapsed": "scale",
+            "Active": "nominal",
+            "Tier": "ordinal",
+            "Notes": "nominal",
+        },
+        column_formats={
+            "Amount (EUR)": {"semantic": "currency", "currency_code": "eur", "decimals": 2},
+            "Count": {"semantic": "unit", "unit_label": "items"},
+            "Ratio": {"semantic": "percent", "decimals": 1},
+            "Order Date": {"date_format": "iso"},
+            "Event Time": {"timezone": "Europe/Amsterdam", "date_format": "%Y-%m-%d %H:%M"},
+            "Elapsed": {"duration_unit": "h"},
+            "Notes": {"semantic": "general"},
+        },
+        descriptions={"Amount (EUR)": "Net invoice revenue"},
+        labels={"Tier": {"Gold": "Gold Member"}},
+        empty_values={"Notes": ["N/A"]},
+    )
+    return display_to_token
 
 
 def test_column_meta_all_10_physical_types_and_metadata(tmp_path: Path) -> None:
-    arrow_path = tmp_path / "all_types.arrow"
-    tokens = _write_all_10_types_arrow(arrow_path)
-    ds = Dataset(arrow_path)
+    manifest_path = tmp_path / "all_types.json"
+    tokens = _write_all_10_types_manifest(manifest_path)
+    ds = Dataset(manifest_path)
 
     # Lookup works via BOTH storage token AND display name!
     m_amt_tok = ds.column_meta(tokens["Amount (EUR)"])
@@ -200,6 +127,10 @@ def test_column_meta_all_10_physical_types_and_metadata(tmp_path: Path) -> None:
         duration_unit=None,
         unit_label=None,
         date_format=None,
+        description="Net invoice revenue",
+        labels=None,
+        empty_values=None,
+        ordered=False,
     )
 
     assert ds.column_meta("Count") == ColumnMeta(
@@ -246,22 +177,28 @@ def test_column_meta_all_10_physical_types_and_metadata(tmp_path: Path) -> None:
     assert ds.column_meta("Active").data_type == "boolean"
     assert ds.column_meta("Active").measure == "nominal"
 
-    assert ds.column_meta("Tier").data_type == "categorical"
-    assert ds.column_meta("Tier").measure == "ordinal"
+    m_tier = ds.column_meta("Tier")
+    assert m_tier.data_type == "categorical"
+    assert m_tier.measure == "ordinal"
+    assert m_tier.ordered is True
+    assert m_tier.labels == {"Gold": "Gold Member"}
 
     # "general" semantic normalizes to None
-    assert ds.column_meta("Notes").data_type == "text"
-    assert ds.column_meta("Notes").measure == "nominal"
-    assert ds.column_meta("Notes").semantic is None
+    m_notes = ds.column_meta("Notes")
+    assert m_notes.data_type == "text"
+    assert m_notes.measure == "nominal"
+    assert m_notes.semantic is None
+    assert m_notes.empty_values == ("N/A",)
+    assert m_notes.ordered is False
 
     with pytest.raises(KeyError):
         ds.column_meta("DoesNotExist")
 
 
 def test_dataset_select_preserves_native_polars_dtypes_and_factor_levels(tmp_path: Path) -> None:
-    arrow_path = tmp_path / "native_types.arrow"
-    tokens = _write_all_10_types_arrow(arrow_path)
-    ds = Dataset(arrow_path)
+    manifest_path = tmp_path / "native_types.json"
+    tokens = _write_all_10_types_manifest(manifest_path)
+    ds = Dataset(manifest_path)
 
     view = ds.select(
         [
@@ -293,12 +230,10 @@ def test_dataset_select_preserves_native_polars_dtypes_and_factor_levels(tmp_pat
 
     # Non-alphabetical dictionary order preserved in factor_levels!
     assert factor_levels(df["Tier"]) == ["Gold", "Silver", "Bronze"]
-    # Native temporal / duration / decimal / boolean columns never crash factor_levels or factor_codes!
     assert factor_levels(df["Order Date"]) == ["2026-01-15", "2026-02-01", "2026-03-20"]
     assert factor_levels(df["Clock"]) == ["08:15:00", "12:30:00", "17:45:30"]
     dur_lvls = factor_levels(df["Elapsed"])
     assert len(dur_lvls) == 3
-    # Sorted chronologically: 45 min < 1 hour < 2h 30m
     assert dur_lvls[0] == "0:45:00"
     assert dur_lvls[1] == "1:00:00"
     assert dur_lvls[2] == "2:30:00"
@@ -316,64 +251,73 @@ def test_dataset_select_preserves_native_polars_dtypes_and_factor_levels(tmp_pat
         sub.column_meta("Count")
 
 
-def test_column_meta_on_ds2_and_av2_manifests(tmp_path: Path) -> None:
-    # 1. ds2 manifest (O(1), no blob open needed for column_meta)
-    blob = tmp_path / "c0.arrow"
-    pa_tbl = pa.table(
+def test_column_meta_on_v3_dataset_and_view_manifests_o1(tmp_path: Path) -> None:
+    # 1. `kind == "dataset"` manifest (O(1), pure Polars blob)
+    cols_dir = tmp_path / "cols"
+    cols_dir.mkdir(parents=True)
+    blob = cols_dir / "g_base.arrow"
+    pl.DataFrame(
         {
-            "c0": pa.array([decimal.Decimal("10.000000")], type=pa.decimal128(38, 6)),
-            "c1": pa.array(
+            "c0": pl.Series([decimal.Decimal("10.000000")], dtype=pl.Decimal(38, 6)),
+            "c1": pl.Series(
                 [datetime.datetime(2026, 5, 1, 8, 0, tzinfo=datetime.timezone.utc)],
-                type=pa.timestamp("us", tz="America/New_York"),
+                dtype=pl.Datetime("us", "America/New_York"),
             ),
         }
-    )
-    with pa.OSFile(str(blob), "wb") as sink:
-        with pa_ipc.new_file(sink, pa_tbl.schema) as w:
-            w.write_table(pa_tbl)
+    ).write_ipc(blob, compression="lz4")
 
     tok_rev = _d11_token("Revenue")
     tok_ts = _d11_token("Created")
-    ds2_path = tmp_path / "rev_0.json"
-    ds2_path.write_text(
+    ds_path = tmp_path / "rev_0.json"
+    ds_path.write_text(
         json.dumps(
             {
-                "format_version": "ds2",
+                "format_version": "jasp-table-v3",
+                "kind": "dataset",
+                "dataset_id": "ds-1",
                 "dataset_uid": "u-1",
-                "row_rev": 0,
+                "revision": 0,
                 "rows": 1,
+                "row_rev": 0,
                 "columns": [
                     {
                         "name": tok_rev,
                         "display_name": "Revenue",
-                        "level": "scale",
-                        "arrow_type": "decimal128",
-                        "decimal_scale": 6,
-                        "semantic": "currency",
-                        "currency_code": "USD",
-                        "decimals": 2,
-                        "col_rev": 1,
-                        "blob": "c0.arrow",
+                        "measure": "scale",
+                        "data_type": "decimal128",
+                        "nullable": True,
+                        "col_hash": "h-rev",
+                        "blob": "cols/g_base.arrow",
                         "blob_col": "c0",
+                        "format": {
+                            "decimal_scale": 6,
+                            "semantic": "currency",
+                            "currency_code": "USD",
+                            "decimals": 2,
+                        },
                     },
                     {
                         "name": tok_ts,
                         "display_name": "Created",
-                        "level": "scale",
-                        "arrow_type": "timestamp",
-                        "timezone": "America/New_York",
-                        "date_format": "iso",
-                        "col_rev": 1,
-                        "blob": "c0.arrow",
+                        "measure": "scale",
+                        "data_type": "timestamp",
+                        "nullable": True,
+                        "col_hash": "h-ts",
+                        "blob": "cols/g_base.arrow",
                         "blob_col": "c1",
+                        "format": {
+                            "timezone": "America/New_York",
+                            "date_format": "iso",
+                        },
                     },
                 ],
+                "storage": {"next_rev": 1, "filters": []},
             }
         ),
         encoding="utf-8",
     )
-    ds2 = Dataset(ds2_path)
-    assert ds2.column_meta("Revenue") == ColumnMeta(
+    ds = Dataset(ds_path)
+    assert ds.column_meta("Revenue") == ColumnMeta(
         name=tok_rev,
         display_name="Revenue",
         measure="scale",
@@ -383,63 +327,78 @@ def test_column_meta_on_ds2_and_av2_manifests(tmp_path: Path) -> None:
         decimals=2,
         decimal_scale=6,
     )
-    assert ds2.column_meta(tok_ts).timezone == "America/New_York"
-    assert ds2.column_meta("Created").data_type == "datetime"
+    assert ds.column_meta(tok_ts).timezone == "America/New_York"
+    assert ds.column_meta("Created").data_type == "datetime"
 
-    # 2. av2 manifest (lazy footer-only Arrow field inspection)
-    meta_blob = tmp_path / "av2_blob.arrow"
-    av_schema = pa.schema(
-        [
-            pa.field(
-                "c0",
-                pa.date32(),
-                metadata={"jasp:measure": "ordinal", "jasp:date_format": "iso"},
-            )
-        ]
-    )
-    av_tbl = pa.Table.from_arrays(
-        [pa.array([datetime.date(2026, 1, 1)], type=pa.date32())], schema=av_schema
-    )
-    with pa.OSFile(str(meta_blob), "wb") as sink:
-        with pa_ipc.new_file(sink, av_schema) as w:
-            w.write_table(av_tbl)
+    # 2. `kind == "view"` manifest referencing an absolute pure blob path with O(1) metadata
+    views_dir = tmp_path / "views"
+    (views_dir / "rows").mkdir(parents=True)
+    row_blob = views_dir / "rows" / "r0.arrow"
+    pl.DataFrame({"__base_row": pl.Series([0], dtype=pl.Int32)}).write_ipc(row_blob, compression="lz4")
 
-    tok_d = _d11_token("Wave Date")
-    av2_path = tmp_path / "view.json"
-    av2_path.write_text(
+    view_path = views_dir / "v_bg.json"
+    view_path.write_text(
         json.dumps(
             {
-                "format_version": "av2",
+                "format_version": "jasp-table-v3",
+                "kind": "view",
+                "dataset_id": "ds-1",
+                "dataset_uid": "u-1",
+                "revision": 0,
                 "rows": 1,
-                "row_mask_hash": "rmh",
-                "token_map": {tok_d: "Wave Date"},
-                "col_hashes": {tok_d: "h1"},
+                "row_rev": 0,
                 "columns": [
                     {
-                        "field": tok_d,
-                        "token": tok_d,
-                        "as": "ordinal",
-                        "path": str(meta_blob),
+                        "name": f"{tok_rev}_scale",
+                        "display_name": "Revenue",
+                        "measure": "scale",
+                        "data_type": "decimal128",
+                        "nullable": True,
+                        "col_hash": "h-rev-v",
+                        "blob": str(blob),
                         "blob_col": "c0",
+                        "format": {
+                            "decimal_scale": 6,
+                            "semantic": "currency",
+                            "currency_code": "EUR",
+                            "decimals": 2,
+                        },
+                        "view": {"source_token": tok_rev, "cast": "scale"},
                     }
                 ],
+                "view": {
+                    "view_id": "v-bg",
+                    "row_mask_hash": "rmh-0",
+                    "base_row": {
+                        "blob": "rows/r0.arrow",
+                        "blob_col": "__base_row",
+                        "base_rows": 1,
+                        "base_row_rev": 0,
+                    },
+                    "spec": {},
+                },
             }
         ),
         encoding="utf-8",
     )
-    av_ds = Dataset(av2_path)
-    m_av = av_ds.column_meta("Wave Date")
-    assert m_av.name == tok_d
-    assert m_av.display_name == "Wave Date"
-    assert m_av.data_type == "date"
-    assert m_av.measure == "ordinal"
-    assert m_av.date_format == "iso"
+    vds = Dataset(view_path)
+    m = vds.column_meta(tok_rev)
+    assert m.data_type == "decimal"
+    assert m.decimal_scale == 6
+    assert m.semantic == "currency"
+    assert m.currency_code == "EUR"
+    assert m.decimals == 2
+    fs = ColumnFormatSpec.from_column_meta(m)
+    assert fs is not None
+    assert fs.kind == "currency"
+    assert fs.currencyCode == "EUR"
+    assert fs.currencySymbol == "€"
 
 
 def test_column_format_spec_from_meta_and_wire_emission(tmp_path: Path) -> None:
-    arrow_path = tmp_path / "fmt_wire.arrow"
-    _write_all_10_types_arrow(arrow_path)
-    ds = Dataset(arrow_path)
+    manifest_path = tmp_path / "fmt_wire.json"
+    _write_all_10_types_manifest(manifest_path)
+    ds = Dataset(manifest_path)
 
     spec_eur = ColumnFormatSpec.from_column_meta(ds.column_meta("Amount (EUR)"))
     assert spec_eur is not None
@@ -473,9 +432,12 @@ def test_column_format_spec_from_meta_and_wire_emission(tmp_path: Path) -> None:
 
     # Plain unformatted column -> None
     assert ColumnFormatSpec.from_column_meta(ds.column_meta("Notes")) is None
-    assert ColumnFormatSpec.from_column_meta(
-        ColumnMeta(name="x", display_name="X", measure="scale", data_type="float64")
-    ) is None
+    assert (
+        ColumnFormatSpec.from_column_meta(
+            ColumnMeta(name="x", display_name="X", measure="scale", data_type="float64")
+        )
+        is None
+    )
 
     # TableColumn / Column accepts both ColumnFormatSpec and dict (snake_case & camelCase)
     assert Column is TableColumn
@@ -532,60 +494,3 @@ def test_column_format_spec_from_meta_and_wire_emission(tmp_path: Path) -> None:
     assert row0["rev"] == pytest.approx(1234.56)
     assert row0["dt"] == "2026-12-24"
     assert row0["dur"] == 7_200_000_000
-
-
-def test_av2_hardlinked_base_blob_reads_entry_metadata(tmp_path: Path) -> None:
-    """Zero-copy hardlinked `bg_*.arrow` blobs have empty Arrow field metadata; `av2` carries
-    authoritative `jasp:*` metadata in `entry["metadata"]` (must win over empty/stale blob meta)."""
-    blob = tmp_path / "bg_base.arrow"
-    pa_tbl = pa.Table.from_arrays(
-        [pa.array([decimal.Decimal("12.345600")], type=pa.decimal128(38, 6))],
-        schema=pa.schema([pa.field("c0", pa.decimal128(38, 6))]),
-    )
-    with pa.OSFile(str(blob), "wb") as sink:
-        with pa_ipc.new_file(sink, pa_tbl.schema) as w:
-            w.write_table(pa_tbl)
-
-    tok = _d11_token("Amount EUR")
-    av2_path = tmp_path / "view.json"
-    av2_path.write_text(
-        json.dumps(
-            {
-                "format_version": "av2",
-                "view_id": "v-bg",
-                "base_revision": 0,
-                "dataset_id": "ds-1",
-                "rows": 1,
-                "token_map": {tok: "Amount EUR"},
-                "columns": [
-                    {
-                        "field": f"{tok}_scale",
-                        "token": tok,
-                        "as": "scale",
-                        "path": str(blob),
-                        "blob_col": "c0",
-                        "metadata": {
-                            "jasp:display_name": "Amount EUR",
-                            "jasp:type": "scale",
-                            "jasp:semantic": "currency",
-                            "jasp:currency_code": "EUR",
-                            "jasp:decimals": "2",
-                        },
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-    ds = Dataset(av2_path)
-    m = ds.column_meta(tok)
-    assert m.data_type == "decimal"
-    assert m.decimal_scale == 6
-    assert m.semantic == "currency"
-    assert m.currency_code == "EUR"
-    assert m.decimals == 2
-    fs = ColumnFormatSpec.from_column_meta(m)
-    assert fs is not None
-    assert fs.kind == "currency"
-    assert fs.currencyCode == "EUR"
-    assert fs.currencySymbol == "€"

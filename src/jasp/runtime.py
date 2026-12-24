@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Literal, Mapping, Sequence, TypeVar, get_origin, get_type_hints
 
 import polars as pl
-import pyarrow as pa
 from pydantic import BaseModel, ConfigDict
 from pydantic.alias_generators import to_camel
 
@@ -322,8 +321,6 @@ def _inspect_step_shape(
     for val in values:
         if isinstance(val, pl.DataFrame):
             return val.height, val.width
-        if isinstance(val, pa.Table):
-            return val.num_rows, val.num_columns
     if ctx is not None and ctx.dataset is not None:
         return ctx.dataset.num_rows, ctx.dataset.num_cols
     return None, None
@@ -451,7 +448,7 @@ def step(
         `None` to disable the cap on a `cache="auto"` step.
     max_rows / max_cols / max_cells:
         Opt-in data size limits (default `None` = unlimited). Checked in O(1) against any
-        `DatasetView` / `Dataset` / `pl.DataFrame` / `pa.Table` passed to the step (or the active
+        `DatasetView` / `Dataset` / `pl.DataFrame` passed to the step (or the active
         `RunContext.dataset`). When exceeded and not overridden, raises `StepLimitExceeded`.
     limit_id:
         Stable identifier used in `limitOverrides` / `overrideLimits` (defaults to `func.__name__`).
@@ -749,13 +746,14 @@ def _resolve_view_casts_in_options(
     options: Mapping[str, Any],
     datasets: Sequence[Dataset],
 ) -> dict[str, Any]:
-    """Disambiguate QML `{value, types}` variable wrappers against materialized `av2` cast columns.
+    """Disambiguate QML `{value, types}` variable wrappers against materialized `jasp-table-v3` view cast columns.
 
     Mirrors `Desktop/analysis/analysis.cpp` (`ViewStapleCollector`) and `jaspRunner/R/runner.R`
-    (`convert_variable_node`) without mutating the caller's dict: when an `av2` view materializes
-    multiple casts for the same column (e.g. `<tok>_ordinal` and `<tok>_scale`), a `{value, types}`
-    slot requesting `scale` resolves directly to `<tok>_scale` (`Float64` from `data_runner`).
-    Single-cast columns stay bare so cross-option bare references (`modelTerms`, etc.) stay aligned.
+    (`convert_variable_node`) without mutating the caller's dict: when a `jasp-table-v3` view
+    materializes multiple casts for the same column (e.g. `<tok>_ordinal` and `<tok>_scale`), a
+    `{value, types}` slot requesting `scale` resolves directly to `<tok>_scale` (`Float64` from
+    `data_runner`). Single-cast columns stay bare so cross-option bare references (`modelTerms`,
+    etc.) stay aligned.
     """
     if not datasets or not any(ds._fingerprints.cast_aliases for ds in datasets):
         return dict(options)

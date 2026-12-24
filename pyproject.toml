@@ -12,7 +12,6 @@ dependencies = [
     "msgspec>=0.18",
     "numpy>=1.26",
     "polars>=1.15",
-    "pyarrow>=18.0",
     "pydantic>=2.9",
     "pynng>=0.8",
     "tzdata>=2024.1",

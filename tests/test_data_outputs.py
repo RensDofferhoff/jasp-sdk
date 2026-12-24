@@ -7,8 +7,6 @@ import threading
 from pathlib import Path
 
 import polars as pl
-import pyarrow as pa
-import pyarrow.ipc as pa_ipc
 import pytest
 
 import jasp
@@ -103,14 +101,19 @@ def test_sparse_column_output_with_row_ids_and_metadata() -> None:
     assert resid_frame["__row_id"].to_list() == [0, 2, 3]
     assert resid_frame["value"].to_list() == pytest.approx([0.5, 0.2, 0.1])
 
-    # Arrow metadata overlays on ordinal Bucket column.
-    bucket_tbl = res.output_column_tables["fit_Bucket"]
-    val_field = bucket_tbl.schema.field("value")
-    assert val_field.type == pa.utf8()
-    meta = val_field.metadata or {}
-    assert meta[b"jasp:type"] == b"ordinal"
-    assert json.loads(meta[b"jasp:levels"].decode()) == ["low", "high"]
-    assert json.loads(meta[b"jasp:labels"].decode()) == {"low": "Low Score", "high": "High Score"}
+    # Structured `jasp-table-v3` ColumnDescriptor on ordinal Bucket column + pl.Enum loaded cleanly.
+    bucket_df = res.output_column_tables["fit_Bucket"]
+    assert isinstance(bucket_df, pl.DataFrame)
+    assert isinstance(bucket_df.schema["value"], pl.Enum)
+    assert bucket_df.schema["value"].categories.to_list() == ["low", "high"]
+
+    bucket_desc = res.output_column_descriptor("fit_Bucket")
+    assert bucket_desc["display_name"] == "Bucket"
+    assert bucket_desc["measure"] == "ordinal"
+    assert bucket_desc["data_type"] == "dictionary"
+    assert bucket_desc["levels"] == ["low", "high"]
+    assert bucket_desc["labels"] == {"low": "Low Score", "high": "High Score"}
+    assert "levels_blob" not in bucket_desc
 
     # ColumnOutputNode card was emitted and validated.
     card = res.node("output_column/residuals")
@@ -145,36 +148,52 @@ def test_encoded_d11_column_output_decodes_display_name() -> None:
     assert card.description == "OLS residuals for Reaction Time"
 
 
-def test_view_aligned_filtered_av2_manifest_passes_base_row_path_and_rev(tmp_path: Path) -> None:
-    # Build a filtered av2 manifest: 5 base rows (row_rev=7), 3 active rows [1, 3, 4].
-    col_path = tmp_path / "c0.arrow"
-    row_path = tmp_path / "r0.arrow"
-    pl.DataFrame({"c0": [10.0, 20.0, 30.0]}).write_ipc(col_path)
-    pl.DataFrame({"__base_row": pl.Series([1, 3, 4], dtype=pl.Int32)}).write_ipc(row_path)
+def test_view_aligned_filtered_v3_manifest_passes_base_row_path_and_rev(tmp_path: Path) -> None:
+    # Build a filtered `jasp-table-v3` view manifest: 5 base rows (row_rev=7), 3 active rows [1, 3, 4].
+    cols_dir = tmp_path / "cols"
+    rows_dir = tmp_path / "rows"
+    cols_dir.mkdir(parents=True)
+    rows_dir.mkdir(parents=True)
+    col_path = cols_dir / "c0.arrow"
+    row_path = rows_dir / "r0.arrow"
+    pl.DataFrame({"c0": [10.0, 20.0, 30.0]}).write_ipc(col_path, compression="lz4")
+    pl.DataFrame({"__base_row": pl.Series([1, 3, 4], dtype=pl.Int32)}).write_ipc(row_path, compression="lz4")
 
-    manifest_path = tmp_path / "view_av2.json"
+    manifest_path = tmp_path / "view_v3.json"
     manifest_path.write_text(
         json.dumps(
             {
-                "format_version": "av2",
-                "view_id": "v1",
-                "base_revision": 4,
+                "format_version": "jasp-table-v3",
+                "kind": "view",
                 "dataset_id": "ds-9",
+                "dataset_uid": "uid-9",
+                "revision": 4,
                 "rows": 3,
-                "base_rows": 5,
-                "base_row_rev": 7,
-                "base_row_column": "__base_row",
-                "base_row_path": str(row_path),
-                "token_map": {"x": "x"},
+                "row_rev": 7,
                 "columns": [
                     {
-                        "field": "x_scale",
-                        "token": "x",
-                        "as": "scale",
-                        "path": str(col_path),
+                        "name": "x_scale",
+                        "display_name": "x",
+                        "measure": "scale",
+                        "data_type": "float64",
+                        "nullable": True,
+                        "col_hash": "ch-x",
+                        "blob": "cols/c0.arrow",
                         "blob_col": "c0",
+                        "view": {"source_token": "x", "cast": "scale"},
                     }
                 ],
+                "view": {
+                    "view_id": "v1",
+                    "row_mask_hash": "rmh-1",
+                    "base_row": {
+                        "blob": "rows/r0.arrow",
+                        "blob_col": "__base_row",
+                        "base_rows": 5,
+                        "base_row_rev": 7,
+                    },
+                    "spec": {},
+                },
             }
         ),
         encoding="utf-8",
@@ -200,7 +219,7 @@ def test_view_aligned_filtered_av2_manifest_passes_base_row_path_and_rev(tmp_pat
     assert res.data_outputs is not None
     spec = res.data_outputs["columns"][0]
     assert spec["target_dataset_id"] == "ds-9"
-    assert spec["base_row_path"] == str(row_path)
+    assert spec["base_row_path"] == str(row_path.resolve())
     assert spec["expected_row_rev"] == 7
     assert "row_id_column" not in spec
 
@@ -218,16 +237,20 @@ def test_zero_input_analysis_dataset_output_and_worker_envelope(tmp_path: Path) 
     assert sim_df.shape == (8, 3)
     assert sim_df.columns == ["id", "x", "group"]
 
-    # Check Arrow field metadata stamped on staged dataset.
+    # Check structured `ColumnDescriptor` metadata emitted in `data_outputs` + `pl.Enum` promotion!
     sim_tbl = res.output_dataset_tables["simulated"]
-    g_field = sim_tbl.schema.field("group")
-    assert g_field.type == pa.utf8()
-    g_meta = g_field.metadata or {}
-    assert g_meta[b"jasp:type"] == b"nominal"
-    assert json.loads(g_meta[b"jasp:levels"].decode()) == ["A", "B"]
-    assert json.loads(g_meta[b"jasp:labels"].decode()) == {"A": "Control", "B": "Treatment"}
-    assert json.loads(g_meta[b"jasp:empty_values"].decode()) == ["MISSING"]
-    assert sim_tbl.schema.field("x").metadata[b"jasp:description"] == b"Simulated predictor"
+    assert isinstance(sim_tbl, pl.DataFrame)
+    assert isinstance(sim_tbl.schema["group"], pl.Enum)
+    assert sim_tbl.schema["group"].categories.to_list() == ["A", "B"]
+
+    desc_by_name = res.output_dataset_descriptor_map("simulated")
+    g_desc = desc_by_name["group"]
+    assert g_desc["measure"] == "nominal"
+    assert g_desc["data_type"] == "dictionary"
+    assert g_desc["levels"] == ["A", "B"]
+    assert g_desc["labels"] == {"A": "Control", "B": "Treatment"}
+    assert g_desc["empty_values"] == ["MISSING"]
+    assert desc_by_name["x"]["description"] == "Simulated predictor"
 
     # Check DatasetOutputNode card & mini preview.
     card = res.node("output_dataset/simulated")
@@ -264,9 +287,10 @@ def test_zero_input_analysis_dataset_output_and_worker_envelope(tmp_path: Path) 
     assert len(data_outputs["datasets"]) == 1
     staged_file = out_dir / data_outputs["datasets"][0]["staging_path"]
     assert staged_file.is_file()
-    with pa.memory_map(str(staged_file), "r") as src:
-        staged_tbl = pa_ipc.open_file(src).read_all()
-    assert staged_tbl.num_rows == 6
+    staged_df = pl.read_ipc(staged_file)
+    assert staged_df.height == 6
+    # Verify pure Arrow IPC bytes carry ZERO `jasp:*` headers!
+    assert b"jasp:" not in staged_file.read_bytes()
 
 
 def test_content_hash_determinism_and_length_mismatch_error() -> None:
@@ -356,10 +380,14 @@ def test_multi_dataset_named_slots_d11_decoding_and_worker_envelope(tmp_path: Pa
     assert res.output_column("matched_flag").to_list() == [0, 1, 1]
 
     # Worker envelope with `dataset_slots` (distinct datasets AND self-join).
-    left_path = tmp_path / "left.arrow"
-    right_path = tmp_path / "right.arrow"
-    pl.DataFrame({"id": [1, 2], "a": [10.0, 20.0]}).write_ipc(left_path)
-    pl.DataFrame({"id": [2, 3], "b": [200.0, 300.0]}).write_ipc(right_path)
+    left_ds = jasp.Dataset.from_polars(
+        pl.DataFrame({"id": [1, 2], "a": [10.0, 20.0]}), tmp_path / "left.json", dataset_id="ds-1"
+    )
+    right_ds = jasp.Dataset.from_polars(
+        pl.DataFrame({"id": [2, 3], "b": [200.0, 300.0]}), tmp_path / "right.json", dataset_id="ds-2"
+    )
+    left_path = left_ds.path
+    right_path = right_ds.path
 
     mod = jasp.JaspModule(name="jaspJoinTest", version="0.1.0", analyses={"JoinTwo": _join_two})
     out_dir = tmp_path / "results_join"

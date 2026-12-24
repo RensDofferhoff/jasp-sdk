@@ -10,7 +10,6 @@ from typing import Any, Callable
 
 import numpy as np
 import polars as pl
-import pyarrow as pa
 import pytest
 from pydantic import BaseModel, Field
 
@@ -46,7 +45,7 @@ class _OpaqueObject:
 
 
 def test_tiered_codecs_roundtrip() -> None:
-    """Every codec tier (Polars, PyArrow, NumPy, Pydantic w/ NaN, msgpack, pickle5) round-trips faithfully."""
+    """Every codec tier (Polars, NumPy, Pydantic w/ NaN, msgpack, pickle5) round-trips faithfully."""
     df = pl.DataFrame({"a": [1, 2, 3], "b": [1.5, float("nan"), -2.0], "c": ["x", "y", None]})
     blob, codec = encode_value(df)
     assert codec == "polars_arrow_lz4"
@@ -55,13 +54,6 @@ def test_tiered_codecs_roundtrip() -> None:
     assert df_out.schema == df.schema
     assert df_out["a"].to_list() == [1, 2, 3]
     assert math.isnan(df_out["b"][1])
-
-    pa_tbl = pa.table({"x": [10, 20, 30], "y": ["a", "b", "c"]})
-    blob, codec = encode_value(pa_tbl)
-    assert codec == "pyarrow_arrow_lz4"
-    pa_out = decode_value(blob)
-    assert isinstance(pa_out, pa.Table)
-    assert pa_out.equals(pa_tbl)
 
     arr = np.linspace(0.0, 1.0, 2048, dtype=np.float64)
     blob, codec = encode_value(arr)
@@ -99,11 +91,12 @@ def test_dataset_view_projection_and_column_granular_fingerprints(tmp_path: Path
             "notes": ["ok", "ok", "ok", "ok"],
         }
     )
-    ds_v1 = jasp.Dataset.from_polars(df_v1, tmp_path / "v1.arrow")
+    ds_v1 = jasp.Dataset.from_polars(df_v1, tmp_path / "v1.json")
 
     view_v1 = ds_v1.select(["score", "group"])
     assert set(view_v1.to_polars().columns) == {"score", "group"}
-    assert set(view_v1.to_pyarrow().column_names) == {"score", "group"}
+    assert not hasattr(view_v1, "to_pyarrow")
+    assert not hasattr(ds_v1, "to_pyarrow")
 
     # Enforced projection: attempting to narrow to an unselected column raises PermissionError.
     with pytest.raises(PermissionError):
@@ -111,7 +104,7 @@ def test_dataset_view_projection_and_column_granular_fingerprints(tmp_path: Path
 
     # Edit unrelated column `notes`: full dataset hash changes, projected view hash stays identical!
     df_v2 = df_v1.with_columns(pl.lit("edited-note").alias("notes"))
-    ds_v2 = jasp.Dataset.from_polars(df_v2, tmp_path / "v2.arrow")
+    ds_v2 = jasp.Dataset.from_polars(df_v2, tmp_path / "v2.json")
     view_v2 = ds_v2.select(["score", "group"])
     assert ds_v2.fingerprint != ds_v1.fingerprint
     assert view_v2.fingerprint == view_v1.fingerprint
@@ -121,15 +114,15 @@ def test_dataset_view_projection_and_column_granular_fingerprints(tmp_path: Path
 
     # Edit selected column `score`: projected view hash changes.
     df_v3 = df_v1.with_columns((pl.col("score") + 1.0).alias("score"))
-    ds_v3 = jasp.Dataset.from_polars(df_v3, tmp_path / "v3.arrow")
+    ds_v3 = jasp.Dataset.from_polars(df_v3, tmp_path / "v3.json")
     assert ds_v3.select(["score", "group"]).fingerprint != view_v1.fingerprint
 
     # Change active filter_hash: projected view hash changes.
-    ds_v1_filtered = jasp.Dataset(tmp_path / "v1.arrow", filter_hash="score > 10")
+    ds_v1_filtered = jasp.Dataset(tmp_path / "v1.json", filter_hash="score > 10")
     assert ds_v1_filtered.select(["score", "group"]).fingerprint != view_v1.fingerprint
 
     # Undo back to original data produces the exact same fingerprint again.
-    ds_undo = jasp.Dataset.from_polars(df_v1, tmp_path / "undo.arrow")
+    ds_undo = jasp.Dataset.from_polars(df_v1, tmp_path / "undo.json")
     assert ds_undo.select(["score", "group"]).fingerprint == view_v1.fingerprint
 
 
@@ -500,7 +493,7 @@ def test_assert_valid_module_and_cli_for_all_workspace_modules() -> None:
     assert jasp.testing.check_cli_main([]) == 0
 
 
-def test_jasp_run_encoded_av2_d11_token_decoding(jasp_run) -> None:
+def test_jasp_run_encoded_v3_d11_token_decoding(jasp_run) -> None:
     class Opts(jasp.OptionsModel):
         score_col: str
         group_col: str
@@ -531,22 +524,16 @@ def test_jasp_run_encoded_av2_d11_token_decoding(jasp_run) -> None:
     assert tbl.rows == [{"var": "My Score (%)", "mean": 2.0}]
 
 
-def test_arrow_dictionary_preserves_factor_level_order_as_polars_enum(tmp_path: Path) -> None:
-    """Regression: standard Arrow Dictionary(Int32, Utf8) (without Polars _PL_ENUM_VALUES2)
-    must decode to pl.Enum preserving exact non-alphabetical level order across Dataset & DatasetView."""
-    import pyarrow as pa
-    import pyarrow.feather as feather
-
-    arrow_path = tmp_path / "custom_levels.arrow"
-    dict_arr = pa.DictionaryArray.from_arrays(
-        pa.array([0, 0, 1, None, 1], type=pa.int32()),
-        pa.array(["Zebra", "Alpha"], type=pa.string()),
-        ordered=False,
+def test_jasp_table_v3_dictionary_preserves_factor_level_order_as_polars_enum(tmp_path: Path) -> None:
+    """`jasp-table-v3` `dictionary` columns decode to `pl.Enum` preserving exact non-alphabetical
+    level order across `Dataset` & `DatasetView` using pure Polars (zero pyarrow)."""
+    df_in = pl.DataFrame(
+        {
+            "grp": pl.Series(["Zebra", "Zebra", "Alpha", None, "Alpha"], dtype=pl.Enum(["Zebra", "Alpha"])),
+            "y": pl.Series([1.0, 2.0, 3.0, 4.0, 5.0], dtype=pl.Float64),
+        }
     )
-    tbl = pa.table({"grp": dict_arr, "y": pa.array([1.0, 2.0, 3.0, 4.0, 5.0], type=pa.float64())})
-    feather.write_feather(tbl, arrow_path, compression="uncompressed")
-
-    ds = jasp.Dataset(arrow_path)
+    ds = jasp.Dataset.from_polars(df_in, tmp_path / "custom_levels.json")
     for df in (
         ds.to_polars(),
         ds.scan_polars().collect(),

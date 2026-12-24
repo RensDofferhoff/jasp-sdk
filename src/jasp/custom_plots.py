@@ -29,7 +29,6 @@ from pathlib import Path
 from typing import Any, Callable, Literal
 
 import polars as pl
-import pyarrow as pa
 from pydantic import BaseModel, Field
 
 PlotParamType = Literal["number", "boolean", "select", "string", "color"]
@@ -268,7 +267,7 @@ def sanitize_plain_json(value: Any, *, path: str = "args") -> Any:
             return sanitize_plain_json(value.item(), path=path)
         if hasattr(value, "tolist"):
             return sanitize_plain_json(value.tolist(), path=path)
-    if isinstance(value, (pl.DataFrame, pl.LazyFrame, pa.Table)):
+    if isinstance(value, (pl.DataFrame, pl.LazyFrame)):
         raise TypeError(
             f"Custom plot recipe '{path}' contains a DataFrame/Arrow table. "
             "Pass tabular data via `data={'name': df}` so it is stored as an Arrow IPC sidecar."
@@ -318,10 +317,8 @@ def _coerce_dataframe(value: Any, name: str) -> pl.DataFrame:
         return value
     if isinstance(value, pl.LazyFrame):
         return value.collect()
-    if isinstance(value, pa.Table):
-        return pl.from_arrow(value)  # type: ignore[return-value]
     raise TypeError(
-        f"Custom plot recipe data['{name}'] must be a Polars DataFrame/LazyFrame or PyArrow Table, "
+        f"Custom plot recipe data['{name}'] must be a Polars DataFrame or LazyFrame, "
         f"got {type(value).__name__}."
     )
 

@@ -5,6 +5,8 @@ from typing import Any
 from . import testing
 from .cache import LocalDiskCas, StepCache, decode_value, encode_value
 from .data import (
+    INLINE_LEVELS_THRESHOLD,
+    TABLE_FORMAT_VERSION,
     ColumnMeta,
     Dataset,
     DatasetFingerprints,
@@ -12,7 +14,11 @@ from .data import (
     decode_jasp_token,
     factor_codes,
     factor_levels,
+    levels_blob_hash,
+    resolve_column_levels,
     slug_node_id,
+    write_levels_blob,
+    write_table_manifest_v3,
 )
 from .custom_plots import (
     CustomPlotRecipeSpec,
@@ -123,6 +129,7 @@ __all__ = [
     "DurationUnit",
     "Footnote",
     "FootnoteTarget",
+    "INLINE_LEVELS_THRESHOLD",
     "JaspModule",
     "LegendEditPatch",
     "LimitExceededInfo",
@@ -147,6 +154,7 @@ __all__ = [
     "StepCache",
     "StepLimitExceeded",
     "StepStats",
+    "TABLE_FORMAT_VERSION",
     "TableColumn",
     "TableEditPatch",
     "TableNode",
@@ -167,6 +175,7 @@ __all__ = [
     "eval_formula",
     "factor_codes",
     "factor_levels",
+    "levels_blob_hash",
     "matplotlib_render_helper",
     "parse_formula_num",
     "plot_param",
@@ -174,9 +183,12 @@ __all__ = [
     "progress",
     "raw_formula_str",
     "render_saved_plot_recipe",
+    "resolve_column_levels",
     "rgba_array_to_png",
     "run_analysis",
     "slug_node_id",
     "step",
     "testing",
+    "write_levels_blob",
+    "write_table_manifest_v3",
 ]

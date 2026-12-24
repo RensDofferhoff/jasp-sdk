@@ -23,7 +23,16 @@ from .custom_plots import (
     get_registered_plot_recipe,
     persist_and_render_initial_recipe,
 )
-from .data import ColumnMeta, slug_node_id
+from .data import (
+    ColumnMeta,
+    _default_measure_for_v3_data_type,
+    _infer_v3_data_type_from_polars,
+    _levels_compact_json,
+    _normalize_column_format,
+    _normalize_v3_data_type,
+    slug_node_id,
+    store_column_levels,
+)
 
 NodeStatus = Literal["pending", "running", "complete", "error"]
 ColumnType = Literal["string", "int", "number", "pvalue", "percent", "boolean"]
@@ -213,16 +222,15 @@ def _arrow_sidecar_threshold() -> int:
 
 
 def _to_polars_frame(obj: Any) -> Any | None:
-    """Convert a Polars DataFrame, PyArrow Table, or Pandas DataFrame to Polars (zero-copy when possible)."""
+    """Convert a Polars DataFrame/LazyFrame or Pandas DataFrame to a Polars DataFrame."""
     if obj is None:
         return None
     pl_mod = sys.modules.get("polars")
-    if pl_mod is not None and isinstance(obj, pl_mod.DataFrame):
-        return obj
-    pa_mod = sys.modules.get("pyarrow")
-    if pa_mod is not None and isinstance(obj, pa_mod.Table):
-        import polars as pl
-        return pl.from_arrow(obj)
+    if pl_mod is not None:
+        if isinstance(obj, pl_mod.DataFrame):
+            return obj
+        if isinstance(obj, pl_mod.LazyFrame):
+            return obj.collect()
     pd_mod = sys.modules.get("pandas")
     if pd_mod is not None and isinstance(obj, pd_mod.DataFrame):
         import polars as pl
@@ -231,8 +239,22 @@ def _to_polars_frame(obj: Any) -> Any | None:
 
 
 def _write_arrow_sidecar(df: Any, *, output_dir: Path, prefix: str) -> str:
-    """Write a Polars DataFrame as uncompressed Arrow IPC in `output_dir` and return its relative filename."""
+    """Write a Polars DataFrame as uncompressed Arrow IPC in `output_dir` and return its relative filename.
+
+    Casts `pl.Enum` and `pl.Categorical` columns to `pl.String` before writing because
+    `@uwdata/flechette 2.8` fails on Polars `uint8` dictionary indices, while preserving
+    native `Utf8View` strings.
+    """
     import blake3
+    import polars as pl
+
+    cat_casts = [
+        pl.col(col_name).cast(pl.String)
+        for col_name, dtype in df.schema.items()
+        if isinstance(dtype, (pl.Enum, pl.Categorical))
+    ]
+    if cat_casts:
+        df = df.with_columns(cat_casts)
 
     buf = io.BytesIO()
     df.write_ipc(buf, compression="uncompressed")
@@ -777,112 +799,230 @@ class SectionEditPatch(BaseModel):
     notes: str | None = None
 
 
-# ── Staging Arrow IPC helpers for declarative analysis data outputs ──────────
+# ── Pure-Polars staging Arrow IPC & `jasp-table-v3` ColumnDescriptor helpers ─
 
 
-def _normalize_arrow_array(arr: Any) -> tuple[Any, list[str] | None]:
-    """Normalize a PyArrow Array/ChunkedArray to standard Arrow IPC types accepted by `data_runner`.
-
-    Polars 1.x `.to_arrow()` produces `pa.string_view()` / `pa.large_string()` / dictionary
-    arrays; normalize string views and large strings to `pa.utf8()` so Rust `arrow-rs` and
-    `jasp_arrow_meta` ingest them uniformly. Returns `(pa.Array, inferred_levels)`.
-    """
-    import pyarrow as pa
-
-    if isinstance(arr, pa.ChunkedArray):
-        arr = arr.combine_chunks()
-
-    inferred_levels: list[str] | None = None
-    t = arr.type
-    if pa.types.is_dictionary(t):
-        dict_vals = arr.dictionary
-        if pa.types.is_string_view(dict_vals.type) or pa.types.is_large_string(dict_vals.type):
-            dict_vals = dict_vals.cast(pa.utf8())
-        if pa.types.is_string(dict_vals.type):
-            inferred_levels = [str(v) for v in dict_vals.to_pylist() if v is not None]
-        arr = arr.cast(pa.utf8())
-    elif pa.types.is_string_view(t) or pa.types.is_large_string(t):
-        arr = arr.cast(pa.utf8())
-    elif pa.types.is_float16(t):
-        arr = arr.cast(pa.float64())
-    elif pa.types.is_uint64(t):
-        arr = arr.cast(pa.int64())
-    elif pa.types.is_null(t):
-        arr = pa.nulls(len(arr), type=pa.float64())
-    return arr, inferred_levels
+def _decimal_scale_from_values(vals: Sequence[Any]) -> int:
+    max_frac = 0
+    for v in vals:
+        if isinstance(v, decimal.Decimal) and v.is_finite():
+            exp = v.as_tuple().exponent
+            if isinstance(exp, int) and exp < 0:
+                max_frac = max(max_frac, -exp)
+    return max(6, max_frac)
 
 
-def _coerce_to_arrow_array(values: Any) -> tuple[Any, list[str] | None]:
-    """Coerce a Polars Series, PyArrow Array, NumPy array, or Python sequence into a normalized PyArrow Array."""
-    import pyarrow as pa
-
-    pl_mod = sys.modules.get("polars")
-    if pl_mod is not None and isinstance(values, pl_mod.Series):
-        arr = values.to_arrow()
-    elif isinstance(values, (pa.Array, pa.ChunkedArray)):
-        arr = values
-    elif hasattr(values, "__arrow_array__"):
-        arr = pa.array(values)
-    else:
-        arr = pa.array(list(values))
-    return _normalize_arrow_array(arr)
-
-
-def _infer_measure_type(pa_type: Any) -> MeasureType:
-    import pyarrow as pa
-
-    if (
-        pa.types.is_floating(pa_type)
-        or pa.types.is_integer(pa_type)
-        or pa.types.is_decimal(pa_type)
-        or pa.types.is_date(pa_type)
-        or pa.types.is_timestamp(pa_type)
-        or pa.types.is_time(pa_type)
-        or pa.types.is_duration(pa_type)
-    ):
-        return "scale"
-    return "nominal"
-
-
-def _build_jasp_field_metadata(
+def _normalize_polars_series(
+    series: Any,
     *,
+    name: str,
+    decimal_scale: int | None = None,
+) -> tuple[Any, list[str] | None, str]:
+    """Normalize a Polars `Series` into a pure Arrow IPC column accepted by `data_runner`.
+
+    Returns `(normalized_series, inferred_levels, inferred_v3_data_type)`:
+    - `pl.Enum` / `pl.Categorical` extract ordered levels and cast to pure `pl.String`
+      (so staging `.arrow` files carry zero Polars private `_PL_ENUM_*` / `_PL_CATEGORICAL*`
+      metadata while `ColumnDescriptor` carries authoritative `levels` / `levels_blob`).
+    - `pl.Decimal` normalizes precision to 38 (and optional explicit scale).
+    - `pl.Datetime` / `pl.Duration` normalize to microsecond (`"us"`) precision.
+    - `pl.Null` normalizes to `pl.Float64`, `pl.UInt64` to `pl.Int64`.
+    """
+    import polars as pl
+
+    dtype = series.dtype
+    inferred_levels: list[str] | None = None
+
+    if isinstance(dtype, pl.Enum):
+        inferred_levels = [str(c) for c in dtype.categories.to_list()]
+        series = series.cast(pl.String)
+        v3_dt = "dictionary"
+    elif dtype == pl.Categorical:
+        inferred_levels = list(
+            dict.fromkeys(str(v) for v in series.drop_nulls().cast(pl.String).to_list())
+        )
+        series = series.cast(pl.String)
+        v3_dt = "dictionary"
+    elif dtype == pl.Null:
+        series = series.cast(pl.Float64)
+        v3_dt = "float64"
+    elif dtype == pl.UInt64:
+        series = series.cast(pl.Int64)
+        v3_dt = "int64"
+    elif hasattr(pl, "Float16") and dtype == getattr(pl, "Float16"):
+        series = series.cast(pl.Float64)
+        v3_dt = "float64"
+    elif isinstance(dtype, pl.Decimal):
+        target_scale = int(decimal_scale) if decimal_scale is not None else int(dtype.scale or 6)
+        if dtype.precision != 38 or dtype.scale != target_scale:
+            series = series.cast(pl.Decimal(38, target_scale))
+        v3_dt = "decimal128"
+    elif isinstance(dtype, pl.Datetime):
+        if dtype.time_unit != "us":
+            series = series.cast(pl.Datetime("us", dtype.time_zone))
+        v3_dt = "timestamp"
+    elif isinstance(dtype, pl.Duration):
+        if dtype.time_unit != "us":
+            series = series.cast(pl.Duration("us"))
+        v3_dt = "duration"
+    else:
+        v3_dt = _infer_v3_data_type_from_polars(dtype, has_levels=False)
+
+    return series.alias(name), inferred_levels, v3_dt
+
+
+def _coerce_to_polars_series(
+    values: Any,
+    *,
+    name: str = "value",
+    decimal_scale: int | None = None,
+) -> tuple[Any, list[str] | None, str]:
+    """Coerce a Polars Series, NumPy array, or Python sequence into a normalized Polars Series."""
+    import polars as pl
+
+    if isinstance(values, pl.Series):
+        return _normalize_polars_series(values, name=name, decimal_scale=decimal_scale)
+
+    # NumPy ndarray or array-like
+    type_mod = type(values).__module__
+    if type_mod == "numpy" or hasattr(values, "__array__"):
+        s = pl.Series(name, values)
+        return _normalize_polars_series(s, name=name, decimal_scale=decimal_scale)
+
+    vals = list(values)
+    non_null = [v for v in vals if v is not None]
+    if non_null and all(isinstance(v, decimal.Decimal) for v in non_null):
+        eff_scale = int(decimal_scale) if decimal_scale is not None else _decimal_scale_from_values(non_null)
+        s = pl.Series(name, vals, dtype=pl.Decimal(38, eff_scale))
+    else:
+        s = pl.Series(name, vals, strict=False)
+    return _normalize_polars_series(s, name=name, decimal_scale=decimal_scale)
+
+
+def _coerce_to_polars_dataframe(data: Any) -> Any:
+    """Coerce a Polars DataFrame/LazyFrame, Pandas DataFrame, or column mapping into a Polars DataFrame."""
+    import polars as pl
+
+    df = _to_polars_frame(data)
+    if df is not None:
+        return df
+    if isinstance(data, Mapping):
+        if not data:
+            return pl.DataFrame()
+        cols: list[pl.Series] = []
+        for k, v in data.items():
+            cname = str(k)
+            if isinstance(v, pl.Series):
+                cols.append(v.alias(cname))
+            else:
+                vals = list(v) if not (type(v).__module__ == "numpy" or hasattr(v, "__array__")) else v
+                if isinstance(vals, list):
+                    non_null = [x for x in vals if x is not None]
+                    if non_null and all(isinstance(x, decimal.Decimal) for x in non_null):
+                        eff_scale = _decimal_scale_from_values(non_null)
+                        cols.append(pl.Series(cname, vals, dtype=pl.Decimal(38, eff_scale)))
+                    else:
+                        cols.append(pl.Series(cname, vals, strict=False))
+                else:
+                    cols.append(pl.Series(cname, vals))
+        return pl.DataFrame(cols)
+    raise TypeError(
+        f"Report.output_dataset expects a Polars DataFrame/LazyFrame, Pandas DataFrame, or dict; "
+        f"got {type(data).__name__}"
+    )
+
+
+def _build_column_descriptor(
+    *,
+    staging_dir: Path,
+    col_name: str | None,
+    display_name: str,
     measure_type: MeasureType,
+    series: Any,
+    inferred_v3_dt: str,
+    explicit_data_type: str | None = None,
+    fmt: Mapping[str, Any] | None = None,
+    legacy_metadata: Mapping[str, str] | None = None,
     levels: Sequence[str] | None = None,
     labels: Mapping[Any, str] | None = None,
     description: str | None = None,
     empty_values: Sequence[str] | None = None,
-    extra_metadata: Mapping[str, str] | None = None,
-) -> dict[bytes, bytes]:
+) -> tuple[dict[str, Any], bytes]:
+    """Build a canonical `jasp-table-v3` `ColumnDescriptor` dict matching `wire::table_manifest::ColumnDescriptor`.
+
+    Applies `INLINE_LEVELS_THRESHOLD = 256` (spilling `> 256` levels to `<staging_dir>/meta/levels_<24hex>.json`)
+    and returns `(descriptor_dict, levels_blob_bytes_for_hash)`.
+    """
+    import polars as pl
+
     if measure_type not in ("scale", "ordinal", "nominal"):
         raise ValueError(
             f"Invalid column_type {measure_type!r}; expected 'scale', 'ordinal', or 'nominal'"
         )
-    meta: dict[bytes, bytes] = {}
-    if extra_metadata:
-        for k, v in extra_metadata.items():
-            if isinstance(k, str) and isinstance(v, str) and k:
-                meta[k.encode("utf-8")] = v.encode("utf-8")
-    meta[b"jasp:type"] = measure_type.encode("utf-8")
+
+    raw_dt = explicit_data_type
+    if raw_dt is None and legacy_metadata:
+        raw_dt = legacy_metadata.get("jasp:data_type")
+    if raw_dt is not None:
+        eff_v3_dt = _normalize_v3_data_type(raw_dt)
+        if eff_v3_dt is None:
+            raise ValueError(f"Unknown data_type {raw_dt!r} on column {display_name!r}")
+    elif levels is not None and inferred_v3_dt == "utf8":
+        eff_v3_dt = "dictionary"
+    else:
+        eff_v3_dt = inferred_v3_dt
+
+    dtype = series.dtype
+    inferred_scale: int | None = None
+    if isinstance(dtype, pl.Decimal) and dtype.scale is not None:
+        inferred_scale = int(dtype.scale)
+    inferred_tz: str | None = None
+    if isinstance(dtype, pl.Datetime) and dtype.time_zone:
+        inferred_tz = str(dtype.time_zone)
+
+    fmt_dict = _normalize_column_format(
+        fmt,
+        legacy_metadata,
+        decimal_scale=inferred_scale,
+        timezone=inferred_tz,
+    )
+
+    inline_lvls: list[str] | None = None
+    levels_blob_rel: str | None = None
+    levels_blob_bytes = b""
     if levels is not None:
-        meta[b"jasp:levels"] = json.dumps([str(lv) for lv in levels]).encode("utf-8")
-    if labels is not None:
-        meta[b"jasp:labels"] = json.dumps({str(k): str(v) for k, v in labels.items()}).encode("utf-8")
+        lvls_list = [str(lv) for lv in levels]
+        inline_lvls, levels_blob_rel = store_column_levels(staging_dir, lvls_list)
+        if levels_blob_rel is not None:
+            levels_blob_bytes = _levels_compact_json(lvls_list)
+
+    desc: dict[str, Any] = {}
+    if col_name is not None:
+        desc["name"] = col_name
+    desc["display_name"] = display_name
+    desc["measure"] = measure_type
+    desc["data_type"] = eff_v3_dt
+    if fmt_dict:
+        desc["format"] = fmt_dict
+    if inline_lvls is not None:
+        desc["levels"] = inline_lvls
+    elif levels_blob_rel is not None:
+        desc["levels_blob"] = levels_blob_rel
+    if labels:
+        desc["labels"] = {str(k): str(v) for k, v in labels.items()}
     if description:
-        meta[b"jasp:description"] = str(description).encode("utf-8")
-    if empty_values is not None:
-        meta[b"jasp:empty_values"] = json.dumps([str(v) for v in empty_values]).encode("utf-8")
-    return meta
+        desc["description"] = str(description)
+    if empty_values:
+        desc["empty_values"] = [str(v) for v in empty_values]
+
+    return desc, levels_blob_bytes
 
 
-def _write_staging_arrow_ipc(table: Any, *, output_dir: Path, rel_path: str) -> bytes:
-    """Atomically write a PyArrow Table to `output_dir / rel_path` and return its raw IPC bytes."""
-    import pyarrow as pa
-    import pyarrow.ipc as pa_ipc
-
-    sink = pa.BufferOutputStream()
-    with pa_ipc.new_file(sink, table.schema) as writer:
-        writer.write_table(table)
-    raw = sink.getvalue().to_pybytes()
+def _write_staging_polars_ipc(df: Any, *, output_dir: Path, rel_path: str) -> bytes:
+    """Atomically write a pure Polars DataFrame as LZ4 Arrow IPC to `output_dir / rel_path`."""
+    buf = io.BytesIO()
+    df.write_ipc(buf, compression="lz4")
+    raw = buf.getvalue()
 
     dst = output_dir / rel_path
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -890,24 +1030,6 @@ def _write_staging_arrow_ipc(table: Any, *, output_dir: Path, rel_path: str) -> 
     tmp.write_bytes(raw)
     os.replace(tmp, dst)
     return raw
-
-
-def _coerce_table_input(data: Any) -> Any:
-    """Coerce a Polars/Pandas DataFrame, PyArrow Table, or column mapping into a PyArrow Table."""
-    import pyarrow as pa
-
-    if isinstance(data, pa.Table):
-        return data
-    df = _to_polars_frame(data)
-    if df is not None:
-        return df.to_arrow()
-    if isinstance(data, Mapping):
-        import polars as pl
-
-        return pl.DataFrame(dict(data)).to_arrow()
-    raise TypeError(
-        f"Report.output_dataset expects a Polars DataFrame, PyArrow Table, Pandas DataFrame, or dict; got {type(data).__name__}"
-    )
 
 
 # ── Ergonomic Report builder with progressive streaming support ───────────────
@@ -1277,6 +1399,8 @@ class Report:
         values: Any,
         target: Any = None,
         column_type: MeasureType = "scale",
+        data_type: str | None = None,
+        format: Mapping[str, Any] | None = None,
         row_ids: Any = None,
         levels: Sequence[str] | None = None,
         labels: Mapping[Any, str] | None = None,
@@ -1292,36 +1416,12 @@ class Report:
     ) -> ColumnOutputNode | None:
         """Declare an analysis-linked column to attach to an existing dataset atomically on completion.
 
-        Parameters
-        ----------
-        key:
-            Stable logical output key within this analysis (e.g. `"residuals"`, `"pc_1"`).
-            Re-runs with the same key update the column in-place preserving its D11 storage token.
-        name:
-            User-visible column display name (`jasp:display_name`).
-        values:
-            Column values (`polars.Series`, `pyarrow.Array`, `numpy.ndarray`, or sequence).
-        target:
-            Target `jasp.Dataset`, `jasp.DatasetView`, or dataset ID string. Defaults to the
-            active analysis's primary input `Dataset`.
-        column_type:
-            JASP measurement scale: `"scale"`, `"ordinal"`, or `"nominal"`.
-        row_ids:
-            Optional 0-based base-dataset row indices (e.g. `df["__row_id"]` after `.drop_nulls()`)
-            for sparse O(N) scatter onto the base dataset. Unreferenced rows become null.
-        levels / labels / description / empty_values:
-            Optional JASP column overlays written into Arrow field metadata (`jasp:*`).
-        on_collision:
-            `"disambiguate"` (default, auto-suffixes `"Name (2)"`) or `"error"`.
-        commit:
-            `"auto"` (default — insert into the workspace automatically on completion) or
-            `"manual"` (hold as a preview card in Results until the user clicks "Add (Linked)"
-            or "Add as Copy"). Subject to the user's global Results preference override.
-        show_card:
-            When `True` (default), emits a `ColumnOutputNode` card into the `Report`.
+        Writes a pure Polars Arrow IPC file (`_outputs/col_<key>.arrow`) and attaches a structured
+        `jasp-table-v3` `ColumnDescriptor` (with `INLINE_LEVELS_THRESHOLD = 256` spill to
+        `meta/levels_<24hex>.json`) to the output spec.
         """
         import blake3
-        import pyarrow as pa
+        import polars as pl
 
         if not key or not key.strip():
             raise ValueError("output_column: 'key' must be a non-empty string")
@@ -1376,63 +1476,80 @@ class Report:
                 f"output_column: target must be Dataset, DatasetView, or dataset_id str (got {type(target_obj).__name__})"
             )
 
-        val_arr, inferred_levels = _coerce_to_arrow_array(values)
-        eff_levels = levels if levels is not None else inferred_levels
-        field_meta = _build_jasp_field_metadata(
-            measure_type=column_type,
-            levels=eff_levels,
-            labels=labels,
-            description=description,
-            empty_values=empty_values,
-            extra_metadata=metadata,
-        )
+        explicit_dec_scale: int | None = None
+        if format and "decimal_scale" in format and format["decimal_scale"] is not None:
+            explicit_dec_scale = int(format["decimal_scale"])
+        elif metadata and "jasp:decimal_scale" in metadata:
+            try:
+                explicit_dec_scale = int(metadata["jasp:decimal_scale"])
+            except ValueError:
+                pass
 
         staging_col = "value"
+        val_series, inferred_levels, inferred_v3_dt = _coerce_to_polars_series(
+            values,
+            name=staging_col,
+            decimal_scale=explicit_dec_scale,
+        )
+        eff_levels = levels if levels is not None else inferred_levels
+
         row_id_col: str | None = None
         base_row_path_spec: str | None = None
 
         if row_ids is not None:
-            rid_arr, _ = _coerce_to_arrow_array(row_ids)
-            if len(rid_arr) != len(val_arr):
+            rid_series, _, _ = _coerce_to_polars_series(row_ids, name="__row_id")
+            if rid_series.len() != val_series.len():
                 raise ValueError(
-                    f"output_column('{key}'): len(row_ids) ({len(rid_arr)}) != len(values) ({len(val_arr)})"
+                    f"output_column('{key}'): len(row_ids) ({rid_series.len()}) != len(values) ({val_series.len()})"
                 )
-            rid_arr = rid_arr.cast(pa.int32())
+            rid_series = rid_series.cast(pl.Int32).alias("__row_id")
             row_id_col = "__row_id"
-            schema = pa.schema(
-                [
-                    pa.field(row_id_col, pa.int32()),
-                    pa.field(staging_col, val_arr.type, metadata=field_meta),
-                ]
-            )
-            table = pa.Table.from_arrays([rid_arr, val_arr], schema=schema)
+            staging_df = pl.DataFrame([rid_series, val_series])
         else:
             if (
                 target_base_row_path is not None
                 and target_view_rows is not None
                 and target_base_rows is not None
                 and target_view_rows != target_base_rows
-                and len(val_arr) == target_view_rows
+                and val_series.len() == target_view_rows
             ):
-                # View-aligned on a filtered dataset: pass the view's `__base_row` file to data_runner.
                 base_row_path_spec = target_base_row_path
-            elif target_base_rows is not None and len(val_arr) != target_base_rows:
-                if target_base_row_path is not None and len(val_arr) == target_view_rows:
+            elif target_base_rows is not None and val_series.len() != target_base_rows:
+                if target_base_row_path is not None and val_series.len() == target_view_rows:
                     base_row_path_spec = target_base_row_path
                 else:
                     raise ValueError(
-                        f"output_column('{key}'): length {len(val_arr)} does not match base dataset row count "
+                        f"output_column('{key}'): length {val_series.len()} does not match base dataset row count "
                         f"{target_base_rows} (pass row_ids=df['__row_id'] for sparse/filtered outputs)"
                     )
-            schema = pa.schema([pa.field(staging_col, val_arr.type, metadata=field_meta)])
-            table = pa.Table.from_arrays([val_arr], schema=schema)
+            staging_df = pl.DataFrame([val_series])
 
         staging_dir = self._resolve_staging_dir(output_dir)
+        col_descriptor, levels_blob_bytes = _build_column_descriptor(
+            staging_dir=staging_dir,
+            col_name=None,
+            display_name=name,
+            measure_type=column_type,
+            series=val_series,
+            inferred_v3_dt=inferred_v3_dt,
+            explicit_data_type=data_type,
+            fmt=format,
+            legacy_metadata=metadata,
+            levels=eff_levels,
+            labels=labels,
+            description=description,
+            empty_values=empty_values,
+        )
+
         safe_key = _SAFE_PLOT_ID_RE.sub("_", slug_node_id(key)).strip("_")[:48] or "col"
         rel_path = f"_outputs/col_{safe_key}.arrow"
-        raw_bytes = _write_staging_arrow_ipc(table, output_dir=staging_dir, rel_path=rel_path)
+        raw_bytes = _write_staging_polars_ipc(staging_df, output_dir=staging_dir, rel_path=rel_path)
 
-        h = blake3.blake3(b"jasp-col-out-v1\x00")
+        desc_canon = json.dumps(
+            col_descriptor, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+
+        h = blake3.blake3(b"jasp-col-out-v3\x00")
         h.update(target_dataset_id.encode("utf-8"))
         h.update(b"\x00")
         h.update(name.encode("utf-8"))
@@ -1442,6 +1559,10 @@ class Report:
         h.update((base_row_path_spec or "").encode("utf-8"))
         h.update(b"\x00")
         h.update(on_collision.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(desc_canon)
+        h.update(b"\x00")
+        h.update(levels_blob_bytes)
         h.update(b"\x00")
         h.update(raw_bytes)
         content_hash = h.hexdigest()
@@ -1455,6 +1576,7 @@ class Report:
             "on_collision": on_collision,
             "commit": commit,
             "content_hash": content_hash,
+            "column": col_descriptor,
         }
         if row_id_col is not None:
             spec["row_id_column"] = row_id_col
@@ -1467,8 +1589,8 @@ class Report:
         if not show_card:
             return None
 
-        non_null = len(val_arr) - int(val_arr.null_count)
-        total_rows = target_base_rows if target_base_rows is not None else len(val_arr)
+        non_null = val_series.len() - int(val_series.null_count())
+        total_rows = target_base_rows if target_base_rows is not None else val_series.len()
         node = ColumnOutputNode(
             id=card_id or f"output_column/{key}",
             title=title or name,
@@ -1491,6 +1613,9 @@ class Report:
         target: Any = None,
         row_ids: Any = None,
         column_types: Mapping[str, MeasureType] | None = None,
+        column_data_types: Mapping[str, str] | None = None,
+        column_formats: Mapping[str, Mapping[str, Any]] | None = None,
+        column_metadata: Mapping[str, Mapping[str, str]] | None = None,
         levels: Mapping[str, Sequence[str]] | None = None,
         labels: Mapping[str, Mapping[Any, str]] | None = None,
         descriptions: Mapping[str, str] | None = None,
@@ -1502,41 +1627,40 @@ class Report:
     ) -> list[ColumnOutputNode]:
         """Convenience wrapper around `output_column()` for attaching multiple columns at once.
 
-        Accepts a `polars.DataFrame`, `pyarrow.Table`, or `dict[name, values]`.
+        Accepts a `polars.DataFrame`, `polars.LazyFrame`, `pandas.DataFrame`, or `dict[name, values]`.
         """
-        import pyarrow as pa
-
         items: list[tuple[str, Any]] = []
-        if isinstance(columns, pa.Table):
-            items = [(name, columns.column(name)) for name in columns.column_names]
+        df = _to_polars_frame(columns)
+        if df is not None:
+            items = [(name, df.get_column(name)) for name in df.columns]
+        elif isinstance(columns, Mapping):
+            items = [(str(k), v) for k, v in columns.items()]
         else:
-            df = _to_polars_frame(columns)
-            if df is not None:
-                items = [(name, df.get_column(name)) for name in df.columns]
-            elif isinstance(columns, Mapping):
-                items = [(str(k), v) for k, v in columns.items()]
-            else:
-                raise TypeError(
-                    f"output_columns expects a Polars DataFrame, PyArrow Table, or Mapping; got {type(columns).__name__}"
-                )
+            raise TypeError(
+                f"output_columns expects a Polars DataFrame/LazyFrame or Mapping; got {type(columns).__name__}"
+            )
 
         emitted: list[ColumnOutputNode] = []
         for col_name, vals in items:
             out_key = f"{key_prefix}{col_name}" if key_prefix else col_name
-            arr_tmp, _ = _coerce_to_arrow_array(vals)
-            ctype = (
+            series_tmp, inf_lvls, inf_v3_dt = _coerce_to_polars_series(vals, name=col_name)
+            eff_lvls = levels.get(col_name) if (levels is not None and col_name in levels) else inf_lvls
+            ctype: MeasureType = (
                 column_types[col_name]
                 if (column_types is not None and col_name in column_types)
-                else _infer_measure_type(arr_tmp.type)
+                else _default_measure_for_v3_data_type(inf_v3_dt)  # type: ignore[assignment]
             )
             node = self.output_column(
                 out_key,
                 name=col_name,
-                values=arr_tmp,
+                values=series_tmp,
                 target=target,
                 column_type=ctype,
+                data_type=column_data_types.get(col_name) if column_data_types else None,
+                format=column_formats.get(col_name) if column_formats else None,
+                metadata=column_metadata.get(col_name) if column_metadata else None,
                 row_ids=row_ids,
-                levels=levels.get(col_name) if levels else None,
+                levels=eff_lvls,
                 labels=labels.get(col_name) if labels else None,
                 description=descriptions.get(col_name) if descriptions else None,
                 empty_values=empty_values.get(col_name) if empty_values else None,
@@ -1557,6 +1681,8 @@ class Report:
         data: Any,
         description: str | None = None,
         column_types: Mapping[str, MeasureType] | None = None,
+        column_data_types: Mapping[str, str] | None = None,
+        column_formats: Mapping[str, Mapping[str, Any]] | None = None,
         levels: Mapping[str, Sequence[str]] | None = None,
         labels: Mapping[str, Mapping[Any, str]] | None = None,
         column_descriptions: Mapping[str, str] | None = None,
@@ -1571,27 +1697,11 @@ class Report:
     ) -> DatasetOutputNode | None:
         """Declare a full generated dataset to create or replace in-place as a live workspace tab.
 
-        Parameters
-        ----------
-        key:
-            Stable logical output key within this analysis (e.g. `"simulated"`, `"train"`).
-        title:
-            Dataset tab title shown in JASP's workspace bar.
-        data:
-            `polars.DataFrame`, `pyarrow.Table`, `pandas.DataFrame`, or `dict[col_name, values]`.
-        description:
-            Optional human-readable dataset description.
-        column_types / levels / labels / column_descriptions / empty_values:
-            Optional per-column JASP metadata overlays stamped into the staging Arrow IPC schema.
-        commit:
-            `"auto"` (default — insert into the workspace automatically on completion) or
-            `"manual"` (hold as a preview card in Results until the user clicks "Add (Linked)"
-            or "Add as Copy"). Subject to the user's global Results preference override.
-        show_card:
-            When `True` (default), emits a `DatasetOutputNode` card (with mini preview) into the `Report`.
+        Writes a pure Polars Arrow IPC file (`_outputs/ds_<key>.arrow`) and attaches structured
+        `jasp-table-v3` `ColumnDescriptor` entries (`columns: [...]`) to the output spec.
         """
         import blake3
-        import pyarrow as pa
+        import polars as pl
 
         if not key or not key.strip():
             raise ValueError("output_dataset: 'key' must be a non-empty string")
@@ -1608,54 +1718,89 @@ class Report:
         if description is not None:
             description = decode(description)
 
-        raw_tbl = _coerce_table_input(data)
-        norm_fields: list[pa.Field] = []
-        norm_arrays: list[pa.Array] = []
-        col_names: list[str] = []
+        raw_df = _coerce_to_polars_dataframe(data)
+        staging_dir = self._resolve_staging_dir(output_dir)
 
-        for idx, col_name in enumerate(raw_tbl.column_names):
-            src_field = raw_tbl.schema.field(idx)
-            arr, inferred_levels = _normalize_arrow_array(raw_tbl.column(idx))
-            ctype: MeasureType = (
-                column_types[col_name]
-                if (column_types is not None and col_name in column_types)
-                else _infer_measure_type(arr.type)
+        norm_series: list[pl.Series] = []
+        col_names: list[str] = []
+        col_descriptors: list[dict[str, Any]] = []
+        levels_blob_chunks: list[bytes] = []
+
+        for col_name in raw_df.columns:
+            col_fmt = column_formats.get(col_name) if column_formats else None
+            col_leg = column_metadata.get(col_name) if column_metadata else None
+            explicit_scale: int | None = None
+            if col_fmt and "decimal_scale" in col_fmt and col_fmt["decimal_scale"] is not None:
+                explicit_scale = int(col_fmt["decimal_scale"])
+            elif col_leg and "jasp:decimal_scale" in col_leg:
+                try:
+                    explicit_scale = int(col_leg["jasp:decimal_scale"])
+                except ValueError:
+                    pass
+
+            series, inferred_levels, inferred_v3_dt = _normalize_polars_series(
+                raw_df.get_column(col_name),
+                name=col_name,
+                decimal_scale=explicit_scale,
             )
             eff_levels = (
                 levels[col_name]
                 if (levels is not None and col_name in levels)
                 else inferred_levels
             )
-            extra_meta: dict[str, str] = {}
-            if src_field.metadata:
-                for mk, mv in src_field.metadata.items():
-                    k_str = mk.decode("utf-8", errors="replace")
-                    if k_str.startswith("jasp:"):
-                        extra_meta[k_str] = mv.decode("utf-8", errors="replace")
-            if column_metadata and col_name in column_metadata:
-                extra_meta.update(column_metadata[col_name])
-            fmeta = _build_jasp_field_metadata(
+            ctype: MeasureType = (
+                column_types[col_name]
+                if (column_types is not None and col_name in column_types)
+                else _default_measure_for_v3_data_type(inferred_v3_dt)  # type: ignore[assignment]
+            )
+            disp_name = (
+                decode(col_leg["jasp:display_name"])
+                if (col_leg and col_leg.get("jasp:display_name"))
+                else decode(col_name)
+            )
+            col_desc_text = (
+                decode(column_descriptions[col_name])
+                if (column_descriptions and col_name in column_descriptions)
+                else None
+            )
+            descriptor, lb_bytes = _build_column_descriptor(
+                staging_dir=staging_dir,
+                col_name=col_name,
+                display_name=disp_name,
                 measure_type=ctype,
+                series=series,
+                inferred_v3_dt=inferred_v3_dt,
+                explicit_data_type=column_data_types.get(col_name) if column_data_types else None,
+                fmt=col_fmt,
+                legacy_metadata=col_leg,
                 levels=eff_levels,
                 labels=labels.get(col_name) if labels else None,
-                description=column_descriptions.get(col_name) if column_descriptions else None,
+                description=col_desc_text,
                 empty_values=empty_values.get(col_name) if empty_values else None,
-                extra_metadata=extra_meta or None,
             )
-            norm_fields.append(pa.field(col_name, arr.type, metadata=fmeta))
-            norm_arrays.append(arr)
+            norm_series.append(series)
             col_names.append(col_name)
+            col_descriptors.append(descriptor)
+            levels_blob_chunks.append(lb_bytes)
 
-        norm_tbl = pa.Table.from_arrays(norm_arrays, schema=pa.schema(norm_fields))
-        staging_dir = self._resolve_staging_dir(output_dir)
+        norm_df = pl.DataFrame(norm_series) if norm_series else pl.DataFrame()
         safe_key = _SAFE_PLOT_ID_RE.sub("_", slug_node_id(key)).strip("_")[:48] or "dataset"
         rel_path = f"_outputs/ds_{safe_key}.arrow"
-        raw_bytes = _write_staging_arrow_ipc(norm_tbl, output_dir=staging_dir, rel_path=rel_path)
+        raw_bytes = _write_staging_polars_ipc(norm_df, output_dir=staging_dir, rel_path=rel_path)
 
-        h = blake3.blake3(b"jasp-ds-out-v1\x00")
+        descs_canon = json.dumps(
+            col_descriptors, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+
+        h = blake3.blake3(b"jasp-ds-out-v3\x00")
         h.update(title.encode("utf-8"))
         h.update(b"\x00")
         h.update((description or "").encode("utf-8"))
+        h.update(b"\x00")
+        h.update(descs_canon)
+        for lb in levels_blob_chunks:
+            h.update(b"\x00")
+            h.update(lb)
         h.update(b"\x00")
         h.update(raw_bytes)
         content_hash = h.hexdigest()
@@ -1666,6 +1811,7 @@ class Report:
             "staging_path": rel_path,
             "commit": commit,
             "content_hash": content_hash,
+            "columns": col_descriptors,
         }
         if description is not None:
             spec["description"] = description
@@ -1675,13 +1821,13 @@ class Report:
             return None
 
         preview: OutputPreviewTable | None = None
-        if preview_rows > 0 and preview_cols > 0 and norm_tbl.num_columns > 0 and norm_tbl.num_rows > 0:
+        if preview_rows > 0 and preview_cols > 0 and norm_df.width > 0 and norm_df.height > 0:
             p_cols = col_names[:preview_cols]
-            p_slice = norm_tbl.select(p_cols).slice(0, min(preview_rows, norm_tbl.num_rows))
-            p_col_lists = [p_slice.column(i).to_pylist() for i in range(len(p_cols))]
+            p_slice = norm_df.select(p_cols).head(min(preview_rows, norm_df.height))
+            p_col_lists = [p_slice.get_column(c).to_list() for c in p_cols]
             p_rows = [
                 [_normalize_cell(p_col_lists[c][r]) for c in range(len(p_cols))]
-                for r in range(p_slice.num_rows)
+                for r in range(p_slice.height)
             ]
             preview = OutputPreviewTable(columns=p_cols, rows=p_rows)
 
@@ -1691,8 +1837,8 @@ class Report:
             status="complete",
             outputKey=key,
             description=description,
-            rows=int(norm_tbl.num_rows),
-            cols=int(norm_tbl.num_columns),
+            rows=int(norm_df.height),
+            cols=int(norm_df.width),
             columnNames=col_names,
             preview=preview,
         )

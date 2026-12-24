@@ -15,8 +15,6 @@ import blake3
 import msgspec
 import numpy as np
 import polars as pl
-import pyarrow as pa
-import pyarrow.ipc as pa_ipc
 import zstandard as zstd
 from pydantic import BaseModel
 
@@ -25,7 +23,7 @@ from .data import Dataset, DatasetView
 # Wire format magic + codec tags for CAS blobs.
 _MAGIC = b"JCAS1"
 _TAG_POLARS_ARROW = 1
-_TAG_PYARROW_ARROW = 2
+_TAG_LEGACY_PYARROW_ARROW = 2  # retired when pyarrow was removed
 _TAG_NUMPY_NPY = 3
 _TAG_PYDANTIC_MSGPACK = 4
 _TAG_MSGPACK = 5
@@ -168,13 +166,6 @@ def encode_value(value: Any) -> tuple[bytes, str]:
         value.write_ipc(buf, compression="lz4")
         return _MAGIC + bytes([_TAG_POLARS_ARROW]) + buf.getvalue(), "polars_arrow_lz4"
 
-    if isinstance(value, pa.Table):
-        buf = io.BytesIO()
-        opts = pa_ipc.IpcWriteOptions(compression="lz4")
-        with pa_ipc.new_file(buf, value.schema, options=opts) as writer:
-            writer.write_table(value)
-        return _MAGIC + bytes([_TAG_PYARROW_ARROW]) + buf.getvalue(), "pyarrow_arrow_lz4"
-
     if isinstance(value, np.ndarray) and value.dtype != object:
         buf = io.BytesIO()
         np.save(buf, value, allow_pickle=False)
@@ -211,9 +202,8 @@ def decode_value(blob: bytes) -> Any:
     if tag == _TAG_POLARS_ARROW:
         return pl.read_ipc(io.BytesIO(body))
 
-    if tag == _TAG_PYARROW_ARROW:
-        with pa_ipc.open_file(pa.py_buffer(body)) as reader:
-            return reader.read_all()
+    if tag == _TAG_LEGACY_PYARROW_ARROW:
+        raise ValueError("Legacy PyArrow CAS blob codec is no longer supported (pyarrow was removed)")
 
     if tag == _TAG_NUMPY_NPY:
         compressed = body[0] == 1

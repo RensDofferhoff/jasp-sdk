@@ -8,8 +8,6 @@ from pathlib import Path
 from typing import Any
 
 import polars as pl
-import pyarrow as pa
-import pyarrow.ipc as pa_ipc
 import pynng
 import pytest
 
@@ -22,13 +20,9 @@ def _d11_token(display: str) -> str:
     return "jasp_enc_hex_" + display.encode("utf-8").hex() + "_end"
 
 
-def _write_single_col_blob(path: Path, field: pa.Field, arr: pa.Array) -> None:
+def _write_single_col_blob(path: Path, series: pl.Series) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    schema = pa.schema([field])
-    table = pa.Table.from_arrays([arr], schema=schema)
-    with pa.OSFile(str(path), "wb") as sink:
-        with pa_ipc.new_file(sink, schema) as writer:
-            writer.write_table(table)
+    pl.DataFrame([series]).write_ipc(path, compression="lz4")
 
 
 def _write_jasp_view_ipc(
@@ -38,9 +32,10 @@ def _write_jasp_view_ipc(
     group_name: str = "Group",
     groups: list[str] | None = None,
 ) -> tuple[str, str]:
-    """Write a synthetic orchestrator-materialized `av2` JSON view manifest + per-column `.arrow` blobs."""
+    """Write a synthetic orchestrator-materialized `jasp-table-v3` view manifest + per-column `.arrow` blobs."""
     scores = [10.1, 11.2, 9.8, 10.5, 11.0, 7.2, 6.9, 7.8, 7.1, 7.5]
     grp_vals = groups if groups is not None else (["Treatment"] * 5 + ["Control"] * 5)
+    grp_levels = list(dict.fromkeys(grp_vals))
     base_rows = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18]  # Simulates filtered rows
 
     tok_score = _d11_token(score_name)
@@ -55,27 +50,54 @@ def _write_jasp_view_ipc(
     group_blob = cols_dir / f"{stem}_group.arrow"
     row_blob = rows_dir / f"{stem}_rows.arrow"
 
-    _write_single_col_blob(score_blob, pa.field("c0", pa.float64()), pa.array(scores, type=pa.float64()))
-    _write_single_col_blob(
-        group_blob,
-        pa.field("c0", pa.dictionary(pa.int32(), pa.utf8())),
-        pa.array(grp_vals, type=pa.utf8()).dictionary_encode(),
-    )
-    _write_single_col_blob(row_blob, pa.field("__base_row", pa.int32()), pa.array(base_rows, type=pa.int32()))
+    _write_single_col_blob(score_blob, pl.Series("c0", scores, dtype=pl.Float64))
+    _write_single_col_blob(group_blob, pl.Series("c0", grp_vals, dtype=pl.String))
+    _write_single_col_blob(row_blob, pl.Series("__base_row", base_rows, dtype=pl.Int32))
 
     manifest = {
-        "format_version": "av2",
-        "view_id": f"v-{stem}",
-        "base_revision": 0,
+        "format_version": "jasp-table-v3",
+        "kind": "view",
         "dataset_id": "ds-1",
+        "dataset_uid": f"uid-{stem}",
+        "revision": 0,
         "rows": len(scores),
-        "base_row_column": "__base_row",
-        "base_row_path": str(row_blob),
-        "token_map": {tok_score: score_name, tok_group: group_name},
+        "row_rev": 0,
         "columns": [
-            {"field": f_score, "token": tok_score, "as": "scale", "path": str(score_blob), "blob_col": "c0"},
-            {"field": f_group, "token": tok_group, "as": "nominal", "path": str(group_blob), "blob_col": "c0"},
+            {
+                "name": f_score,
+                "display_name": score_name,
+                "measure": "scale",
+                "data_type": "float64",
+                "nullable": True,
+                "col_hash": f"ch-{stem}-score",
+                "blob": f"cols/{stem}_score.arrow",
+                "blob_col": "c0",
+                "view": {"source_token": tok_score, "cast": "scale"},
+            },
+            {
+                "name": f_group,
+                "display_name": group_name,
+                "measure": "nominal",
+                "data_type": "dictionary",
+                "nullable": True,
+                "col_hash": f"ch-{stem}-group",
+                "blob": f"cols/{stem}_group.arrow",
+                "blob_col": "c0",
+                "levels": grp_levels,
+                "view": {"source_token": tok_group, "cast": "nominal"},
+            },
         ],
+        "view": {
+            "view_id": f"v-{stem}",
+            "row_mask_hash": f"rmh-{stem}",
+            "base_row": {
+                "blob": f"rows/{stem}_rows.arrow",
+                "blob_col": "__base_row",
+                "base_rows": 20,
+                "base_row_rev": 0,
+            },
+            "spec": {},
+        },
     }
     path.write_text(json.dumps(manifest), encoding="utf-8")
     return tok_score, tok_group
@@ -155,23 +177,63 @@ def test_d11_schema_gated_lax_decode_and_collision_safety(tmp_path: Path) -> Non
     tok_a = _d11_token("a")  # "jasp_enc_hex_61_end"
     tok_literal = _d11_token("jasp_enc_hex_61_end")
     tok_kor = _d11_token("국어 점수")
-    raw_path = tmp_path / "raw_cache.arrow"
-    schema = pa.schema(
-        [
-            pa.field(tok_a, pa.float64(), metadata={"jasp:display_name": "a"}),
-            pa.field(tok_literal, pa.float64(), metadata={"jasp:display_name": "jasp_enc_hex_61_end"}),
-            pa.field(tok_kor, pa.float64(), metadata={"jasp:display_name": "국어 점수"}),
-        ]
-    )
-    table = pa.Table.from_arrays(
-        [pa.array([1.0, 2.0]), pa.array([10.0, 20.0]), pa.array([3.0, 4.0])],
-        schema=schema,
-    )
-    with pa.OSFile(str(raw_path), "wb") as sink:
-        with pa_ipc.new_file(sink, schema) as writer:
-            writer.write_table(table)
 
-    ds = jasp.Dataset(raw_path, dataset_id="ds-collision")
+    cols_dir = tmp_path / "cols"
+    cols_dir.mkdir(parents=True)
+    blob = cols_dir / "g0.arrow"
+    pl.DataFrame({"c0": [1.0, 2.0], "c1": [10.0, 20.0], "c2": [3.0, 4.0]}).write_ipc(
+        blob, compression="lz4"
+    )
+    manifest_path = tmp_path / "rev_0.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "format_version": "jasp-table-v3",
+                "kind": "dataset",
+                "dataset_id": "ds-collision",
+                "dataset_uid": "uid-col",
+                "revision": 0,
+                "rows": 2,
+                "row_rev": 0,
+                "columns": [
+                    {
+                        "name": tok_a,
+                        "display_name": "a",
+                        "measure": "scale",
+                        "data_type": "float64",
+                        "nullable": True,
+                        "col_hash": "h0",
+                        "blob": "cols/g0.arrow",
+                        "blob_col": "c0",
+                    },
+                    {
+                        "name": tok_literal,
+                        "display_name": "jasp_enc_hex_61_end",
+                        "measure": "scale",
+                        "data_type": "float64",
+                        "nullable": True,
+                        "col_hash": "h1",
+                        "blob": "cols/g0.arrow",
+                        "blob_col": "c1",
+                    },
+                    {
+                        "name": tok_kor,
+                        "display_name": "국어 점수",
+                        "measure": "scale",
+                        "data_type": "float64",
+                        "nullable": True,
+                        "col_hash": "h2",
+                        "blob": "cols/g0.arrow",
+                        "blob_col": "c2",
+                    },
+                ],
+                "storage": {"next_rev": 1, "filters": []},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ds = jasp.Dataset(manifest_path, dataset_id="ds-collision")
 
     # Token-first resolution selects the two distinct columns cleanly under D11.
     df = ds.select([tok_a, tok_literal]).to_polars()
@@ -495,41 +557,72 @@ def test_removing_dependent_hits_cas_across_different_view_ids_and_reads_zero_ro
     s2_blob = cols_dir / f"{ch_s2}.arrow"
     g_blob = cols_dir / f"{ch_g}.arrow"
     r_blob = rows_dir / f"{row_mask_hash}.arrow"
-    _write_single_col_blob(s1_blob, pa.field("c0", pa.float64()), pa.array([1.0, 2.0, 3.0, 4.0], type=pa.float64()))
-    _write_single_col_blob(s2_blob, pa.field("c0", pa.float64()), pa.array([5.0, 6.0, 7.0, 8.0], type=pa.float64()))
-    _write_single_col_blob(g_blob, pa.field("c0", pa.dictionary(pa.int32(), pa.utf8())), pa.array(["A", "A", "B", "B"], type=pa.utf8()).dictionary_encode())
-    _write_single_col_blob(r_blob, pa.field("__base_row", pa.int32()), pa.array([0, 1, 2, 3], type=pa.int32()))
+    _write_single_col_blob(s1_blob, pl.Series("c0", [1.0, 2.0, 3.0, 4.0], dtype=pl.Float64))
+    _write_single_col_blob(s2_blob, pl.Series("c0", [5.0, 6.0, 7.0, 8.0], dtype=pl.Float64))
+    _write_single_col_blob(g_blob, pl.Series("c0", ["A", "A", "B", "B"], dtype=pl.String))
+    _write_single_col_blob(r_blob, pl.Series("__base_row", [0, 1, 2, 3], dtype=pl.Int32))
 
     def _write_view(path: Path, *, view_id: str, include_s2: bool) -> None:
-        tmap = {tok_s1: "smallEffect", tok_g: "group"}
-        col_hashes = {
-            f"{tok_s1}_scale": ch_s1,
-            f"{tok_g}_nominal": ch_g,
-            "__base_row": row_mask_hash,
-        }
-        columns = [
-            {"field": f"{tok_s1}_scale", "token": tok_s1, "as": "scale", "col_hash": ch_s1, "path": str(s1_blob), "blob_col": "c0"},
-            {"field": f"{tok_g}_nominal", "token": tok_g, "as": "nominal", "col_hash": ch_g, "path": str(g_blob), "blob_col": "c0"},
+        columns: list[dict[str, Any]] = [
+            {
+                "name": f"{tok_s1}_scale",
+                "display_name": "smallEffect",
+                "measure": "scale",
+                "data_type": "float64",
+                "nullable": True,
+                "col_hash": ch_s1,
+                "blob": str(s1_blob),
+                "blob_col": "c0",
+                "view": {"source_token": tok_s1, "cast": "scale"},
+            },
+            {
+                "name": f"{tok_g}_nominal",
+                "display_name": "group",
+                "measure": "nominal",
+                "data_type": "dictionary",
+                "nullable": True,
+                "col_hash": ch_g,
+                "blob": str(g_blob),
+                "blob_col": "c0",
+                "levels": ["A", "B"],
+                "view": {"source_token": tok_g, "cast": "nominal"},
+            },
         ]
         if include_s2:
             columns.insert(
                 1,
-                {"field": f"{tok_s2}_scale", "token": tok_s2, "as": "scale", "col_hash": ch_s2, "path": str(s2_blob), "blob_col": "c0"},
+                {
+                    "name": f"{tok_s2}_scale",
+                    "display_name": "nullEffect",
+                    "measure": "scale",
+                    "data_type": "float64",
+                    "nullable": True,
+                    "col_hash": ch_s2,
+                    "blob": str(s2_blob),
+                    "blob_col": "c0",
+                    "view": {"source_token": tok_s2, "cast": "scale"},
+                },
             )
-            tmap[tok_s2] = "nullEffect"
-            col_hashes[f"{tok_s2}_scale"] = ch_s2
         meta = {
-            "format_version": "av2",
-            "view_id": view_id,
-            "base_revision": 0,
+            "format_version": "jasp-table-v3",
+            "kind": "view",
             "dataset_id": "ds-1",
+            "dataset_uid": "uid-cas",
+            "revision": 0,
             "rows": 4,
-            "base_row_column": "__base_row",
-            "base_row_path": str(r_blob),
-            "token_map": tmap,
-            "row_mask_hash": row_mask_hash,
-            "col_hashes": col_hashes,
+            "row_rev": 0,
             "columns": columns,
+            "view": {
+                "view_id": view_id,
+                "row_mask_hash": row_mask_hash,
+                "base_row": {
+                    "blob": str(r_blob),
+                    "blob_col": "__base_row",
+                    "base_rows": 4,
+                    "base_row_rev": 0,
+                },
+                "spec": {},
+            },
         }
         path.write_text(json.dumps(meta), encoding="utf-8")
 
@@ -538,11 +631,17 @@ def test_removing_dependent_hits_cas_across_different_view_ids_and_reads_zero_ro
     _write_view(v_two, view_id="v-two-deps", include_s2=True)
     _write_view(v_one, view_id="v-one-dep", include_s2=False)
 
-    # Verify O(1) manifest fast path: `DatasetFingerprints.from_arrow_file` MUST NOT open any Arrow file!
-    def _forbid_open_file(*args: Any, **kwargs: Any) -> Any:
-        raise AssertionError("O(1) av2 manifest path must not call pyarrow.ipc.open_file()")
+    # Verify O(1) manifest fast path: `DatasetFingerprints.from_manifest` MUST NOT open any Arrow file!
+    scan_calls: list[str] = []
+    real_scan_ipc = pl.scan_ipc
 
-    monkeypatch.setattr(pa_ipc, "open_file", _forbid_open_file)
+    def _tracking_scan_ipc(source: Any, *args: Any, **kwargs: Any) -> Any:
+        scan_calls.append(str(source))
+        return real_scan_ipc(source, *args, **kwargs)
+
+    monkeypatch.setattr(pl, "scan_ipc", _tracking_scan_ipc)
+    _ = DatasetFingerprints.from_manifest(v_two, dataset_id="ds-1")
+    assert scan_calls == []
 
     calls: dict[str, int] = {}
 
@@ -604,50 +703,71 @@ def test_removing_dependent_hits_cas_across_different_view_ids_and_reads_zero_ro
     assert calls == {tok_s1: 1, tok_s2: 1}
 
 
-def test_av2_c0_named_blobs_polars_and_pyarrow_multi_column(tmp_path: Path) -> None:
-    """1-column `av2` blobs use fixed internal Arrow field name `"c0"` so base `ds2` blobs
-    can be zero-copy hardlinked into views; Polars and PyArrow reads must alias them to
-    their logical/physical output names without duplicate-column collisions."""
+def test_v3_c0_named_blobs_polars_multi_column(tmp_path: Path) -> None:
+    """1-column `jasp-table-v3` blobs use fixed internal Arrow field name `"c0"` so base dataset blobs
+    can be zero-copy hardlinked into views; Polars reads must alias them to their logical/physical
+    output names without duplicate-column collisions."""
     cols_dir = tmp_path / "views" / "cols"
+    rows_dir = tmp_path / "views" / "rows"
     cols_dir.mkdir(parents=True, exist_ok=True)
+    rows_dir.mkdir(parents=True, exist_ok=True)
 
-    tok_a = "jasp_enc_hex_" + "alpha".encode("utf-8").hex()
-    tok_b = "jasp_enc_hex_" + "beta".encode("utf-8").hex()
+    tok_a = _d11_token("alpha")
+    tok_b = _d11_token("beta")
     a_blob = cols_dir / "a.arrow"
     b_blob = cols_dir / "b.arrow"
+    r_blob = rows_dir / "r.arrow"
     pl.DataFrame({"c0": [1.5, 2.5, 3.5]}).write_ipc(a_blob, compression="lz4")
     pl.DataFrame({"c0": ["x", "y", "x"]}).write_ipc(b_blob, compression="lz4")
+    pl.DataFrame({"__base_row": pl.Series([0, 1, 2], dtype=pl.Int32)}).write_ipc(r_blob, compression="lz4")
 
     manifest_path = tmp_path / "views" / "v_test.json"
     manifest_path.write_text(
         json.dumps(
             {
-                "format_version": "av2",
-                "view_id": "v_test",
-                "base_revision": 0,
+                "format_version": "jasp-table-v3",
+                "kind": "view",
                 "dataset_id": "ds-1",
+                "dataset_uid": "uid-c0",
+                "revision": 0,
                 "rows": 3,
-                "token_map": {tok_a: "alpha", tok_b: "beta"},
-                "row_mask_hash": "rhash_0",
-                "col_hashes": {f"{tok_a}_scale": "ha", f"{tok_b}_nominal": "hb"},
+                "row_rev": 0,
                 "columns": [
                     {
-                        "field": f"{tok_a}_scale",
-                        "token": tok_a,
-                        "as": "scale",
+                        "name": f"{tok_a}_scale",
+                        "display_name": "alpha",
+                        "measure": "scale",
+                        "data_type": "float64",
+                        "nullable": True,
                         "col_hash": "ha",
-                        "path": str(a_blob),
+                        "blob": str(a_blob),
                         "blob_col": "c0",
+                        "view": {"source_token": tok_a, "cast": "scale"},
                     },
                     {
-                        "field": f"{tok_b}_nominal",
-                        "token": tok_b,
-                        "as": "nominal",
+                        "name": f"{tok_b}_nominal",
+                        "display_name": "beta",
+                        "measure": "nominal",
+                        "data_type": "dictionary",
+                        "nullable": True,
                         "col_hash": "hb",
-                        "path": str(b_blob),
+                        "blob": str(b_blob),
                         "blob_col": "c0",
+                        "levels": ["y", "x"],
+                        "view": {"source_token": tok_b, "cast": "nominal"},
                     },
                 ],
+                "view": {
+                    "view_id": "v_test",
+                    "row_mask_hash": "rhash_0",
+                    "base_row": {
+                        "blob": "rows/r.arrow",
+                        "blob_col": "__base_row",
+                        "base_rows": 3,
+                        "base_row_rev": 0,
+                    },
+                    "spec": {},
+                },
             }
         ),
         encoding="utf-8",
@@ -657,30 +777,28 @@ def test_av2_c0_named_blobs_polars_and_pyarrow_multi_column(tmp_path: Path) -> N
     full_pl = ds.to_polars()
     assert full_pl.columns == [f"{tok_a}_scale", f"{tok_b}_nominal"]
     assert full_pl[f"{tok_a}_scale"].to_list() == [1.5, 2.5, 3.5]
-
-    full_pa = ds.to_pyarrow()
-    assert full_pa.column_names == [f"{tok_a}_scale", f"{tok_b}_nominal"]
+    assert isinstance(full_pl.schema[f"{tok_b}_nominal"], pl.Enum)
+    assert full_pl.schema[f"{tok_b}_nominal"].categories.to_list() == ["y", "x"]
 
     sub = ds.select([tok_a, "beta"])
     sub_pl = sub.to_polars()
     assert sub_pl.columns == [tok_a, "beta"]
     assert sub_pl["beta"].to_list() == ["x", "y", "x"]
+    assert isinstance(sub_pl.schema["beta"], pl.Enum)
+    assert sub_pl.schema["beta"].categories.to_list() == ["y", "x"]
 
-    sub_pa = sub.to_pyarrow()
-    assert sub_pa.column_names == [tok_a, "beta"]
 
-
-def test_ds2_passthrough_manifest_o1_fingerprint_and_projected_reads(
+def test_v3_dataset_passthrough_o1_fingerprint_and_projected_reads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Pass-through `ds2` base dataset manifests resolve fingerprints in O(1) without opening
-    any `.arrow` blobs, and support Polars + PyArrow multi-column reads over `"c0"` blobs."""
+    """Pass-through `jasp-table-v3` `kind='dataset'` manifests resolve fingerprints in O(1) without
+    opening any `.arrow` blobs, and support Polars multi-column reads over `"c0"` blobs."""
     ds_dir = tmp_path / "datasets" / "ds-1"
     cols_dir = ds_dir / "cols"
     cols_dir.mkdir(parents=True, exist_ok=True)
 
-    tok_x = "jasp_enc_hex_" + "score".encode("utf-8").hex()
-    tok_g = "jasp_enc_hex_" + "group".encode("utf-8").hex()
+    tok_x = _d11_token("score")
+    tok_g = _d11_token("group")
     pl.DataFrame({"c0": [10.0, 20.0, 30.0]}).write_ipc(cols_dir / "x.arrow", compression="lz4")
     pl.DataFrame({"c0": ["A", "B", "A"]}).write_ipc(cols_dir / "g.arrow", compression="lz4")
 
@@ -688,45 +806,49 @@ def test_ds2_passthrough_manifest_o1_fingerprint_and_projected_reads(
     manifest_path.write_text(
         json.dumps(
             {
-                "format_version": "ds2",
+                "format_version": "jasp-table-v3",
+                "kind": "dataset",
+                "dataset_id": "ds-1",
                 "dataset_uid": "uid-123",
+                "revision": 0,
                 "rows": 3,
                 "row_rev": 0,
-                "next_rev": 1,
                 "columns": [
                     {
                         "name": tok_x,
                         "display_name": "score",
-                        "level": "scale",
-                        "arrow_type": "float64",
+                        "measure": "scale",
+                        "data_type": "float64",
+                        "nullable": True,
+                        "col_hash": "hx-0",
                         "blob": "cols/x.arrow",
                         "blob_col": "c0",
-                        "col_rev": 0,
-                        "data_rev": 0,
                     },
                     {
                         "name": tok_g,
                         "display_name": "group",
-                        "level": "nominal",
-                        "arrow_type": "dictionary",
+                        "measure": "nominal",
+                        "data_type": "dictionary",
+                        "nullable": True,
+                        "col_hash": "hg-0",
                         "blob": "cols/g.arrow",
                         "blob_col": "c0",
-                        "col_rev": 0,
-                        "data_rev": 0,
+                        "levels": ["B", "A"],
                     },
                 ],
-                "filters": [],
+                "storage": {"next_rev": 1, "filters": []},
             }
         ),
         encoding="utf-8",
     )
 
-    # Fingerprinting a `ds2` manifest MUST NOT open any Arrow file.
-    def _forbid_open_file(*args: Any, **kwargs: Any) -> Any:
-        raise AssertionError("O(1) ds2 manifest fingerprinting must not open Arrow IPC files")
+    # Fingerprinting a `jasp-table-v3` manifest MUST NOT open any Arrow file.
+    def _forbid_scan(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("O(1) v3 manifest fingerprinting must not open Arrow IPC files")
 
-    monkeypatch.setattr(pa_ipc, "open_file", _forbid_open_file)
-    fps = DatasetFingerprints.from_arrow_file(manifest_path, dataset_id="ds-1")
+    monkeypatch.setattr(pl, "scan_ipc", _forbid_scan)
+    monkeypatch.setattr(pl, "read_ipc", _forbid_scan)
+    fps = DatasetFingerprints.from_manifest(manifest_path, dataset_id="ds-1")
     assert fps.display_name(tok_x) == "score"
     assert fps.resolve_physical("score") == tok_x
     assert fps.resolve_physical("group") == tok_g
@@ -737,20 +859,19 @@ def test_ds2_passthrough_manifest_o1_fingerprint_and_projected_reads(
     assert df.columns == ["score", tok_g]
     assert df["score"].to_list() == [10.0, 20.0, 30.0]
     assert df[tok_g].to_list() == ["A", "B", "A"]
-
-    tbl = ds.to_pyarrow()
-    assert tbl.column_names == [tok_x, tok_g]
-    assert tbl.column(tok_x).to_pylist() == [10.0, 20.0, 30.0]
+    assert isinstance(df.schema[tok_g], pl.Enum)
+    assert df.schema[tok_g].categories.to_list() == ["B", "A"]
 
 
-def test_clumped_multiblob_ds2_and_av2_reads_grouped_and_ordered(tmp_path: Path) -> None:
-    """Clumped multi-column `ds2` and `av2` manifests honor `blob_col`, open each distinct blob
-    once, and preserve exact requested column ordering even when columns interleave across blobs."""
+def test_clumped_multiblob_v3_dataset_and_view_reads_grouped_and_ordered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Clumped multi-column `jasp-table-v3` dataset & view manifests honor `blob_col`, open each
+    distinct blob ONCE, and preserve exact requested column ordering even when interleaved."""
     ds_dir = tmp_path / "datasets" / "ds-clumped"
     cols_dir = ds_dir / "cols"
     cols_dir.mkdir(parents=True, exist_ok=True)
 
-    # 2 clumped blobs: g0 holds (c0, c1), g1 holds (c0, c1).
     pl.DataFrame({"c0": [1.0, 2.0, 3.0], "c1": ["A", "B", "A"]}).write_ipc(
         cols_dir / "g0.arrow", compression="lz4"
     )
@@ -763,75 +884,84 @@ def test_clumped_multiblob_ds2_and_av2_reads_grouped_and_ordered(tmp_path: Path)
     ds_manifest.write_text(
         json.dumps(
             {
-                "format_version": "ds2",
+                "format_version": "jasp-table-v3",
+                "kind": "dataset",
+                "dataset_id": "ds-clumped",
                 "dataset_uid": "uid-clump",
+                "revision": 0,
                 "rows": 3,
                 "row_rev": 0,
-                "next_rev": 1,
                 "columns": [
                     {
                         "name": toks[0],
                         "display_name": "a",
-                        "level": "scale",
-                        "arrow_type": "float64",
+                        "measure": "scale",
+                        "data_type": "float64",
+                        "nullable": True,
+                        "col_hash": "h0",
                         "blob": "cols/g0.arrow",
                         "blob_col": "c0",
-                        "col_rev": 0,
-                        "data_rev": 0,
                     },
                     {
                         "name": toks[1],
                         "display_name": "b",
-                        "level": "nominal",
-                        "arrow_type": "dictionary",
+                        "measure": "nominal",
+                        "data_type": "dictionary",
+                        "nullable": True,
+                        "col_hash": "h1",
                         "blob": "cols/g0.arrow",
                         "blob_col": "c1",
-                        "col_rev": 0,
-                        "data_rev": 0,
+                        "levels": ["A", "B"],
                     },
                     {
                         "name": toks[2],
                         "display_name": "c",
-                        "level": "scale",
-                        "arrow_type": "float64",
+                        "measure": "scale",
+                        "data_type": "float64",
+                        "nullable": True,
+                        "col_hash": "h2",
                         "blob": "cols/g1.arrow",
                         "blob_col": "c0",
-                        "col_rev": 0,
-                        "data_rev": 0,
                     },
                     {
                         "name": toks[3],
                         "display_name": "d",
-                        "level": "scale",
-                        "arrow_type": "float64",
+                        "measure": "scale",
+                        "data_type": "float64",
+                        "nullable": True,
+                        "col_hash": "h3",
                         "blob": "cols/g1.arrow",
                         "blob_col": "c1",
-                        "col_rev": 0,
-                        "data_rev": 0,
                     },
                 ],
-                "filters": [],
+                "storage": {"next_rev": 1, "filters": []},
             }
         ),
         encoding="utf-8",
     )
 
+    opened_blobs: list[str] = []
+    real_scan_ipc = pl.scan_ipc
+
+    def _count_scan_ipc(source: Any, *args: Any, **kwargs: Any) -> Any:
+        opened_blobs.append(str(source))
+        return real_scan_ipc(source, *args, **kwargs)
+
+    monkeypatch.setattr(pl, "scan_ipc", _count_scan_ipc)
+
     ds = jasp.Dataset(ds_manifest, dataset_id="ds-clumped")
-    # Interleaved selection across g1, g0, g1, g0:
+    # Interleaved selection across g1, g0, g1, g0 -> only 2 unique blobs opened (once each)!
     view = ds.select(["d", "a", "c", "b"])
     df = view.to_polars()
+    assert len(opened_blobs) == 2
     assert df.columns == ["d", "a", "c", "b"]
     assert df["d"].to_list() == [100.0, 200.0, 300.0]
     assert df["a"].to_list() == [1.0, 2.0, 3.0]
     assert df["c"].to_list() == [10.0, 20.0, 30.0]
     assert df["b"].to_list() == ["A", "B", "A"]
+    assert isinstance(df.schema["b"], pl.Enum)
 
-    tbl = view.to_pyarrow()
-    assert tbl.column_names == ["d", "a", "c", "b"]
-    assert tbl.column("d").to_pylist() == [100.0, 200.0, 300.0]
-    assert tbl.column("b").to_pylist() == ["A", "B", "A"]
-
-    # Clumped `av2` manifest referencing both blobs via `blob_col`:
+    # Clumped `kind == "view"` manifest referencing both blobs via absolute paths:
     view_manifest = tmp_path / "view_clumped.json"
     row_blob = tmp_path / "rows.arrow"
     pl.DataFrame({"__base_row": pl.Series([0, 1, 2], dtype=pl.Int32)}).write_ipc(
@@ -840,49 +970,74 @@ def test_clumped_multiblob_ds2_and_av2_reads_grouped_and_ordered(tmp_path: Path)
     view_manifest.write_text(
         json.dumps(
             {
-                "format_version": "av2",
-                "view_id": "v-clump",
-                "base_revision": 0,
+                "format_version": "jasp-table-v3",
+                "kind": "view",
                 "dataset_id": "ds-clumped",
+                "dataset_uid": "uid-clump",
+                "revision": 0,
                 "rows": 3,
-                "base_row_column": "__base_row",
-                "base_row_path": str(row_blob),
-                "token_map": {toks[0]: "a", toks[1]: "b", toks[2]: "c"},
+                "row_rev": 0,
                 "columns": [
                     {
-                        "field": f"{toks[2]}_scale",
-                        "token": toks[2],
-                        "as": "scale",
-                        "path": str(cols_dir / "g1.arrow"),
+                        "name": f"{toks[2]}_scale",
+                        "display_name": "c",
+                        "measure": "scale",
+                        "data_type": "float64",
+                        "nullable": True,
+                        "col_hash": "h2",
+                        "blob": str(cols_dir / "g1.arrow"),
                         "blob_col": "c0",
+                        "view": {"source_token": toks[2], "cast": "scale"},
                     },
                     {
-                        "field": f"{toks[0]}_scale",
-                        "token": toks[0],
-                        "as": "scale",
-                        "path": str(cols_dir / "g0.arrow"),
+                        "name": f"{toks[0]}_scale",
+                        "display_name": "a",
+                        "measure": "scale",
+                        "data_type": "float64",
+                        "nullable": True,
+                        "col_hash": "h0",
+                        "blob": str(cols_dir / "g0.arrow"),
                         "blob_col": "c0",
+                        "view": {"source_token": toks[0], "cast": "scale"},
                     },
                     {
-                        "field": f"{toks[1]}_nominal",
-                        "token": toks[1],
-                        "as": "nominal",
-                        "path": str(cols_dir / "g0.arrow"),
+                        "name": f"{toks[1]}_nominal",
+                        "display_name": "b",
+                        "measure": "nominal",
+                        "data_type": "dictionary",
+                        "nullable": True,
+                        "col_hash": "h1",
+                        "blob": str(cols_dir / "g0.arrow"),
                         "blob_col": "c1",
+                        "levels": ["B", "A"],
+                        "view": {"source_token": toks[1], "cast": "nominal"},
                     },
                 ],
+                "view": {
+                    "view_id": "v-clump",
+                    "row_mask_hash": "rmh-clump",
+                    "base_row": {
+                        "blob": str(row_blob),
+                        "blob_col": "__base_row",
+                        "base_rows": 3,
+                        "base_row_rev": 0,
+                    },
+                    "spec": {},
+                },
             }
         ),
         encoding="utf-8",
     )
+    opened_blobs.clear()
     vds = jasp.Dataset(view_manifest, dataset_id="ds-clumped")
     vdf = vds.select(["b", "c", "a"]).to_polars()
+    assert len(opened_blobs) == 2
     assert vdf.columns == ["b", "c", "a"]
     assert vdf["b"].to_list() == ["A", "B", "A"]
+    assert isinstance(vdf.schema["b"], pl.Enum)
+    assert vdf.schema["b"].categories.to_list() == ["B", "A"]
     assert vdf["c"].to_list() == [10.0, 20.0, 30.0]
     assert vdf["a"].to_list() == [1.0, 2.0, 3.0]
-    vtbl = vds.to_pyarrow()
-    assert vtbl.column_names == [f"{toks[2]}_scale", f"{toks[0]}_scale", f"{toks[1]}_nominal"]
 
 
 
@@ -1075,7 +1230,7 @@ def test_attach_dev_session_caller_thread_fresh_cas_and_abort(tmp_path: Path) ->
     assert reg_seen["priority"] == 10
     assert str(reg_seen["runner_id"]).startswith("dev-python-")
     assert "base_uri" not in reg_seen["capabilities"][0]
-    assert reg_seen["environment"]["view_formats"] == ["av2"]
+    assert reg_seen["environment"]["view_formats"] == ["jasp-table-v3"]
     assert reg_seen["environment"]["result_schemas"] == ["neo-v2"]
 
     # Every run executed directly on the calling thread (required for pdb / IDE breakpoints)
@@ -1096,8 +1251,8 @@ def test_resolve_datasets_per_slot_filtered_views_including_self_join(tmp_path: 
     """Slot-tagged `view_refs` bind independent filtered views per slot, even for a self-join on ds-1."""
     from jasp.worker import _resolve_datasets_from_work
 
-    left_path = tmp_path / "left_view.arrow"
-    right_path = tmp_path / "right_view.arrow"
+    left_path = tmp_path / "left_view.json"
+    right_path = tmp_path / "right_view.json"
     jasp.Dataset.from_polars(pl.DataFrame({"id": [1, 2], "x": [10.0, 20.0]}), left_path, dataset_id="ds-1")
     jasp.Dataset.from_polars(pl.DataFrame({"id": [3, 4], "x": [30.0, 40.0]}), right_path, dataset_id="ds-1")
 

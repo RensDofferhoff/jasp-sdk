@@ -1,4 +1,4 @@
-"""Tests for av2 view-cast option resolution (`{value, types}` -> pre-cast av2 columns)."""
+"""Tests for `jasp-table-v3` view-cast option resolution (`{value, types}` -> pre-cast view columns)."""
 
 from __future__ import annotations
 
@@ -7,76 +7,93 @@ from pathlib import Path
 from typing import Any
 
 import polars as pl
-import pyarrow as pa
-import pyarrow.ipc as pa_ipc
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 import jasp
 from jasp.testing import assert_no_leaked_tokens
 
 
-def _write_arrow(path: Path, tbl: pa.Table) -> None:
-    with pa.OSFile(str(path), "wb") as sink:
-        with pa_ipc.new_file(sink, tbl.schema) as writer:
-            writer.write_table(tbl)
-
-
-def _make_dual_cast_av2(tmp_path: Path) -> tuple[jasp.Dataset, str, str]:
-    """Create an av2 view matching data_runner when `facFive` is projected as both ordinal and scale."""
+def _make_dual_cast_v3_view(tmp_path: Path) -> tuple[jasp.Dataset, str, str]:
+    """Create a `jasp-table-v3` view matching data_runner when `facFive` is projected as both ordinal and scale."""
     v1_tok = "jasp_enc_hex_5631_end"
     f5_tok = "jasp_enc_hex_66616346697665_end"
 
-    _write_arrow(
-        tmp_path / "v1.arrow",
-        pa.table({"c0": pa.array([1.0, 2.0, 3.0, 4.0, 5.0], type=pa.float64())}),
+    cols_dir = tmp_path / "cols"
+    rows_dir = tmp_path / "rows"
+    cols_dir.mkdir(parents=True)
+    rows_dir.mkdir(parents=True)
+
+    pl.DataFrame({"c0": pl.Series([1.0, 2.0, 3.0, 4.0, 5.0], dtype=pl.Float64)}).write_ipc(
+        cols_dir / "v1.arrow", compression="lz4"
     )
-    dict_arr = pa.DictionaryArray.from_arrays(
-        pa.array([0, 1, 2, 3, 4], type=pa.int32()),
-        pa.array(["1", "2", "3", "4", "5"], type=pa.string()),
+    pl.DataFrame({"c12": pl.Series(["1", "2", "3", "4", "5"], dtype=pl.String)}).write_ipc(
+        cols_dir / "f5_ord.arrow", compression="lz4"
     )
-    _write_arrow(tmp_path / "f5_ord.arrow", pa.table({"c12": dict_arr}))
-    _write_arrow(
-        tmp_path / "f5_scale.arrow",
-        pa.table({"c0": pa.array([1.0, 2.0, 3.0, 4.0, 5.0], type=pa.float64())}),
+    pl.DataFrame({"c0": pl.Series([1.0, 2.0, 3.0, 4.0, 5.0], dtype=pl.Float64)}).write_ipc(
+        cols_dir / "f5_scale.arrow", compression="lz4"
     )
-    _write_arrow(
-        tmp_path / "rows.arrow",
-        pa.table({"__base_row": pa.array([0, 1, 2, 3, 4], type=pa.int32())}),
+    pl.DataFrame({"__base_row": pl.Series([0, 1, 2, 3, 4], dtype=pl.Int32)}).write_ipc(
+        rows_dir / "rows.arrow", compression="lz4"
     )
 
-    av2 = {
-        "format_version": "av2",
+    v3 = {
+        "format_version": "jasp-table-v3",
+        "kind": "view",
         "dataset_id": "ds-1",
+        "dataset_uid": "uid-dual",
+        "revision": 0,
         "rows": 5,
-        "base_row_column": "__base_row",
-        "base_row_path": str(tmp_path / "rows.arrow"),
-        "token_map": {v1_tok: "V1", f5_tok: "facFive"},
+        "row_rev": 0,
         "columns": [
             {
-                "as": "scale",
+                "name": f"{v1_tok}_scale",
+                "display_name": "V1",
+                "measure": "scale",
+                "data_type": "float64",
+                "nullable": True,
+                "col_hash": "ch-v1-scale",
+                "blob": "cols/v1.arrow",
                 "blob_col": "c0",
-                "field": f"{v1_tok}_scale",
-                "path": str(tmp_path / "v1.arrow"),
-                "token": v1_tok,
+                "view": {"source_token": v1_tok, "cast": "scale"},
             },
             {
-                "as": "ordinal",
+                "name": f"{f5_tok}_ordinal",
+                "display_name": "facFive",
+                "measure": "ordinal",
+                "data_type": "dictionary",
+                "nullable": True,
+                "col_hash": "ch-f5-ord",
+                "blob": "cols/f5_ord.arrow",
                 "blob_col": "c12",
-                "field": f"{f5_tok}_ordinal",
-                "path": str(tmp_path / "f5_ord.arrow"),
-                "token": f5_tok,
+                "levels": ["1", "2", "3", "4", "5"],
+                "view": {"source_token": f5_tok, "cast": "ordinal"},
             },
             {
-                "as": "scale",
+                "name": f"{f5_tok}_scale",
+                "display_name": "facFive",
+                "measure": "scale",
+                "data_type": "float64",
+                "nullable": True,
+                "col_hash": "ch-f5-scale",
+                "blob": "cols/f5_scale.arrow",
                 "blob_col": "c0",
-                "field": f"{f5_tok}_scale",
-                "path": str(tmp_path / "f5_scale.arrow"),
-                "token": f5_tok,
+                "view": {"source_token": f5_tok, "cast": "scale"},
             },
         ],
+        "view": {
+            "view_id": "v-dual",
+            "row_mask_hash": "rmh-dual",
+            "base_row": {
+                "blob": "rows/rows.arrow",
+                "blob_col": "__base_row",
+                "base_rows": 5,
+                "base_row_rev": 0,
+            },
+            "spec": {},
+        },
     }
     manifest = tmp_path / "view.json"
-    manifest.write_text(json.dumps(av2), encoding="utf-8")
+    manifest.write_text(json.dumps(v3), encoding="utf-8")
     return jasp.Dataset(manifest, dataset_id="ds-1"), v1_tok, f5_tok
 
 
@@ -104,8 +121,8 @@ class _DualRoleOpts(BaseModel):
         return {k: _unwrap(v) for k, v in data.items()}
 
 
-def test_dual_cast_av2_resolves_scale_and_ordinal_without_casts(tmp_path: Path) -> None:
-    ds, v1_tok, f5_tok = _make_dual_cast_av2(tmp_path)
+def test_dual_cast_v3_resolves_scale_and_ordinal_without_casts(tmp_path: Path) -> None:
+    ds, v1_tok, f5_tok = _make_dual_cast_v3_view(tmp_path)
 
     # Single-cast column V1 stays bare (preserves cross-option bare-string equality)
     assert ds.resolve_cast(v1_tok, "scale") == v1_tok
@@ -173,6 +190,7 @@ def test_dual_cast_av2_resolves_scale_and_ordinal_without_casts(tmp_path: Path) 
     # Pre-converted Arrow dtypes loaded directly from data_runner (zero casts in analysis)
     assert observed["scale_dtype"] == pl.Float64
     assert isinstance(observed["factor_dtype"], pl.Enum)
+    assert observed["factor_dtype"].categories.to_list() == ["1", "2", "3", "4", "5"]
     assert observed["scale_sum"] == 15.0
     assert observed["scale_disp"] == "facFive"
 
