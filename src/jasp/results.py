@@ -13,9 +13,22 @@ from pathlib import Path
 import re
 import sys
 import tempfile
-from typing import Annotated, Any, Callable, Iterator, Literal, Mapping, Sequence, Union
+from typing import TYPE_CHECKING, Annotated, Any, Callable, Iterator, Literal, Mapping, Sequence, Union
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Discriminator, Field, Tag
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Discriminator,
+    Field,
+    SerializerFunctionWrapHandler,
+    Tag,
+    field_validator,
+    model_serializer,
+)
+
+if TYPE_CHECKING:
+    import polars as pl
 
 from .custom_plots import (
     CustomPlotRecipeSpec,
@@ -175,6 +188,40 @@ def _normalize_cell(val: Any) -> Any:
     return val
 
 
+def _sanitize_json_tree(val: Any) -> Any:
+    """Recursively sanitize a JSON payload (`BaseNode.export`, `DataNode.data`, etc.).
+
+    Normalizes IEEE 754 special floats (`NaN` -> `"NaN"`, `±Inf` -> `"Inf"`/`"-Inf"`),
+    `None`, `Decimal`, temporal objects, NumPy scalars/arrays, Polars Series, and nested
+    containers into strict RFC 8259 JSON-safe Python values.
+    """
+    if val is None or isinstance(val, (bool, int, str)):
+        return val
+    if isinstance(val, Mapping):
+        return {str(k): _sanitize_json_tree(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [_sanitize_json_tree(v) for v in val]
+    if isinstance(val, BaseModel):
+        return _sanitize_json_tree(val.model_dump(mode="python"))
+    if type(val).__module__ == "numpy":
+        if hasattr(val, "ndim") and getattr(val, "ndim", 0) > 0 and hasattr(val, "tolist"):
+            return _sanitize_json_tree(val.tolist())
+        if hasattr(val, "item") and callable(val.item):
+            return _sanitize_json_tree(val.item())
+    pl_mod = sys.modules.get("polars")
+    if pl_mod is not None and isinstance(val, pl_mod.Series):
+        return _sanitize_json_tree(val.to_list())
+    return _normalize_cell(val)
+
+
+def _sanitize_export(export: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if export is None:
+        return None
+    if not isinstance(export, Mapping):
+        raise TypeError(f"export must be a mapping or None, got {type(export).__name__}")
+    return {str(k): _sanitize_json_tree(v) for k, v in export.items()}
+
+
 
 def _altair_validate_enabled() -> bool:
     """Return True when `JASP_ALTAIR_VALIDATE` opts into Altair's Python JSON-Schema check."""
@@ -262,6 +309,40 @@ def _write_arrow_sidecar(df: Any, *, output_dir: Path, prefix: str) -> str:
     digest = blake3.blake3(raw_bytes).hexdigest()[:12]
     safe_prefix = _SAFE_PLOT_ID_RE.sub("_", prefix).strip("_")[:40] or "plot"
     filename = f"plotdata_{safe_prefix}_{digest}.arrow"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    dst = output_dir / filename
+    if not dst.exists():
+        tmp = output_dir / f".{filename}.{os.getpid()}.tmp"
+        tmp.write_bytes(raw_bytes)
+        os.replace(tmp, dst)
+    return filename
+
+
+def _write_data_arrow_sidecar(df: Any, *, output_dir: Path, node_id: str) -> str:
+    """Write a Polars/Pandas DataFrame or LazyFrame as an LZ4 Arrow IPC Feather sidecar in `output_dir`.
+
+    Uses `CompatLevel.oldest()` when supported so both Python (`polars`) and R (`arrow::read_feather`)
+    can read string/factor columns without `Utf8View` compatibility issues.
+    """
+    import blake3
+    import polars as pl
+
+    frame = _to_polars_frame(df)
+    if frame is None:
+        raise TypeError(
+            f"Report.data(df=...) expects a Polars DataFrame/LazyFrame or Pandas DataFrame, got {type(df).__name__}"
+        )
+
+    buf = io.BytesIO()
+    compat_cls = getattr(pl, "CompatLevel", None)
+    if compat_cls is not None and hasattr(compat_cls, "oldest"):
+        frame.write_ipc(buf, compression="lz4", compat_level=compat_cls.oldest())
+    else:
+        frame.write_ipc(buf, compression="lz4")
+    raw_bytes = buf.getvalue()
+    digest = blake3.blake3(raw_bytes).hexdigest()[:12]
+    safe_prefix = _SAFE_PLOT_ID_RE.sub("_", slug_node_id(node_id)).strip("_")[:40] or "data"
+    filename = f"data_{safe_prefix}_{digest}.arrow"
     output_dir.mkdir(parents=True, exist_ok=True)
     dst = output_dir / filename
     if not dst.exists():
@@ -478,26 +559,40 @@ class Footnote(BaseModel):
     target: Literal["table"] | FootnoteTarget = "table"
 
 
-class TableNode(BaseModel):
-    type: Literal["table"] = "table"
+class BaseNode(BaseModel):
     id: str
     title: str | None = None
     status: NodeStatus = "complete"
     error: NodeError | None = None
+    export: dict[str, Any] | None = Field(default=None)
+
+    @field_validator("export", mode="before")
+    @classmethod
+    def _validate_export(cls, v: Any) -> dict[str, Any] | None:
+        if v is None:
+            return None
+        return _sanitize_export(v)
+
+    @model_serializer(mode="wrap")
+    def _serialize_base_node(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data = handler(self)
+        if isinstance(data, dict) and data.get("export") is None:
+            data.pop("export", None)
+        return data
+
+
+class TableNode(BaseNode):
+    type: Literal["table"] = "table"
     columns: list[TableColumn] = Field(default_factory=list)
     rows: list[dict[str, Any]] | None = None
     rowsRef: str | None = None
     footnotes: list[Footnote] = Field(default_factory=list)
 
 
-class VegaLitePlotNode(BaseModel):
+class VegaLitePlotNode(BaseNode):
     type: Literal["plot"] = "plot"
     kind: Literal["vega_lite"] = "vega_lite"
-    id: str
-    title: str | None = None
     caption: str | None = None
-    status: NodeStatus = "complete"
-    error: NodeError | None = None
     defaultWidth: int = 480
     defaultHeight: int = 320
     spec: dict[str, Any] = Field(default_factory=dict)
@@ -506,14 +601,10 @@ class VegaLitePlotNode(BaseModel):
     selectable: bool | None = None
 
 
-class CustomPlotNode(BaseModel):
+class CustomPlotNode(BaseNode):
     type: Literal["plot"] = "plot"
     kind: Literal["custom"] = "custom"
-    id: str
-    title: str | None = None
     caption: str | None = None
-    status: NodeStatus = "complete"
-    error: NodeError | None = None
     format: str = "svg"
     defaultWidth: int = 480
     defaultHeight: int = 320
@@ -527,12 +618,8 @@ class CustomPlotNode(BaseModel):
 PlotNode = Annotated[Union[VegaLitePlotNode, CustomPlotNode], Field(discriminator="kind")]
 
 
-class TextNode(BaseModel):
+class TextNode(BaseNode):
     type: Literal["text"] = "text"
-    id: str
-    title: str | None = None
-    status: NodeStatus = "complete"
-    error: NodeError | None = None
     format: Literal["markdown", "plain"] = "markdown"
     content: str = ""
 
@@ -547,33 +634,21 @@ class LimitExceededInfo(BaseModel):
     overridable: bool = True
 
 
-class CalloutNode(BaseModel):
+class CalloutNode(BaseNode):
     type: Literal["callout"] = "callout"
-    id: str
-    title: str | None = None
-    status: NodeStatus = "complete"
-    error: NodeError | None = None
     level: Literal["info", "warning", "error"] = "info"
     content: str = ""
     limitInfo: LimitExceededInfo | None = None
 
 
-class CodeNode(BaseModel):
+class CodeNode(BaseNode):
     type: Literal["code"] = "code"
-    id: str
-    title: str | None = None
-    status: NodeStatus = "complete"
-    error: NodeError | None = None
     language: Literal["python", "r"] = "python"
     content: str = ""
 
 
-class ArtifactNode(BaseModel):
+class ArtifactNode(BaseNode):
     type: Literal["artifact"] = "artifact"
-    id: str
-    title: str | None = None
-    status: NodeStatus = "complete"
-    error: NodeError | None = None
     label: str
     asset: str
     mimeType: str
@@ -585,12 +660,8 @@ class OutputPreviewTable(BaseModel):
     rows: list[list[Any]] = Field(default_factory=list)
 
 
-class DatasetOutputNode(BaseModel):
+class DatasetOutputNode(BaseNode):
     type: Literal["dataset_output"] = "dataset_output"
-    id: str
-    title: str | None = None
-    status: NodeStatus = "complete"
-    error: NodeError | None = None
     outputKey: str
     description: str | None = None
     rows: int = 0
@@ -599,12 +670,8 @@ class DatasetOutputNode(BaseModel):
     preview: OutputPreviewTable | None = None
 
 
-class ColumnOutputNode(BaseModel):
+class ColumnOutputNode(BaseNode):
     type: Literal["column_output"] = "column_output"
-    id: str
-    title: str | None = None
-    status: NodeStatus = "complete"
-    error: NodeError | None = None
     outputKey: str
     columnName: str
     targetDatasetId: str | None = None
@@ -612,6 +679,23 @@ class ColumnOutputNode(BaseModel):
     description: str | None = None
     nonNullCount: int | None = None
     totalRows: int | None = None
+
+
+class DataNode(BaseNode):
+    """Invisible machine-readable data node for Syntax SDKs, Autostat Reports, and AI/MCP."""
+
+    type: Literal["data"] = "data"
+    data: dict[str, Any] = Field(default_factory=dict)
+    dataRef: str | None = Field(default=None)
+
+    @field_validator("data", mode="before")
+    @classmethod
+    def _validate_data(cls, v: Any) -> dict[str, Any]:
+        if v is None:
+            return {}
+        if not isinstance(v, Mapping):
+            raise TypeError(f"DataNode.data must be a mapping, got {type(v).__name__}")
+        return {str(k): _sanitize_json_tree(val) for k, val in v.items()}
 
 
 class CommittedColumnOutput(BaseModel):
@@ -642,12 +726,8 @@ class CommittedDataOutputs(BaseModel):
     datasets: list[CommittedDatasetOutput] = Field(default_factory=list)
 
 
-class SectionNode(BaseModel):
+class SectionNode(BaseNode):
     type: Literal["section"] = "section"
-    id: str
-    title: str | None = None
-    status: NodeStatus = "complete"
-    error: NodeError | None = None
     collapsedByDefault: bool = False
     children: list["ResultNode"] = Field(default_factory=list)
 
@@ -676,6 +756,7 @@ ResultNode = Annotated[
         Annotated[ArtifactNode, Tag("artifact")],
         Annotated[DatasetOutputNode, Tag("dataset_output")],
         Annotated[ColumnOutputNode, Tag("column_output")],
+        Annotated[DataNode, Tag("data")],
     ],
     Discriminator(_discriminate_result_node),
 ]
@@ -1126,6 +1207,7 @@ class Report:
         rows: list[dict[str, Any]] | None = None,
         rows_ref: str | None = None,
         footnotes: list[Footnote | dict[str, Any]] | None = None,
+        export: Mapping[str, Any] | None = None,
     ) -> TableNode:
         cols = [c if isinstance(c, TableColumn) else TableColumn.model_validate(c) for c in columns]
         norm_rows = (
@@ -1145,6 +1227,7 @@ class Report:
             rows=norm_rows,
             rowsRef=rows_ref,
             footnotes=fns,
+            export=_sanitize_export(export),
         )
         return self._upsert(node)  # type: ignore[return-value]
 
@@ -1159,6 +1242,7 @@ class Report:
         height: int = 320,
         data_ref: str | None = None,
         output_dir: str | Path | None = None,
+        export: Mapping[str, Any] | None = None,
     ) -> VegaLitePlotNode:
         """Add a Vega-Lite plot (accepts either a raw Vega-Lite dict or an Altair Chart).
 
@@ -1168,8 +1252,13 @@ class Report:
         wire JSON stays tiny and Desktop's GUI thread never serializes raw plot points.
         """
         clean_id = slug_node_id(id)
+        sanitized_export = _sanitize_export(export)
         if isinstance(spec_or_chart, VegaLitePlotNode):
-            node = spec_or_chart
+            node = (
+                spec_or_chart.model_copy(update={"export": sanitized_export})
+                if sanitized_export is not None
+                else spec_or_chart
+            )
         else:
             row_count: int | None = None
             selectable: bool | None = None
@@ -1209,6 +1298,7 @@ class Report:
                 dataRef=data_ref,
                 rowCount=row_count,
                 selectable=selectable,
+                export=sanitized_export,
             )
         return self._upsert(node)  # type: ignore[return-value]
 
@@ -1231,6 +1321,7 @@ class Report:
         height: int = 320,
         dpi: int | None = None,
         output_dir: str | Path | None = None,
+        export: Mapping[str, Any] | None = None,
     ) -> CustomPlotNode:
         """Add a generalized custom plot node (`format`: `'svg'`, `'png'`, or future viewer kind).
 
@@ -1298,6 +1389,7 @@ class Report:
             recipe=recipe_spec,
             recipeKey=resolved_key,
             editable=eff_editable,
+            export=_sanitize_export(export),
         )
         return self._upsert(node)  # type: ignore[return-value]
 
@@ -1308,8 +1400,15 @@ class Report:
         *,
         title: str | None = None,
         fmt: Literal["markdown", "plain"] = "markdown",
+        export: Mapping[str, Any] | None = None,
     ) -> TextNode:
-        node = TextNode(id=id, title=title, format=fmt, content=content)
+        node = TextNode(
+            id=id,
+            title=title,
+            format=fmt,
+            content=content,
+            export=_sanitize_export(export),
+        )
         return self._upsert(node)  # type: ignore[return-value]
 
     def callout(
@@ -1320,6 +1419,7 @@ class Report:
         level: Literal["info", "warning", "error"] = "info",
         title: str | None = None,
         limit_info: LimitExceededInfo | None = None,
+        export: Mapping[str, Any] | None = None,
     ) -> CalloutNode:
         node = CalloutNode(
             id=id,
@@ -1327,6 +1427,7 @@ class Report:
             level=level,
             content=content,
             limitInfo=limit_info,
+            export=_sanitize_export(export),
         )
         return self._upsert(node)  # type: ignore[return-value]
 
@@ -1363,8 +1464,15 @@ class Report:
         *,
         language: Literal["python", "r"] = "python",
         title: str | None = None,
+        export: Mapping[str, Any] | None = None,
     ) -> CodeNode:
-        node = CodeNode(id=id, title=title, language=language, content=content)
+        node = CodeNode(
+            id=id,
+            title=title,
+            language=language,
+            content=content,
+            export=_sanitize_export(export),
+        )
         return self._upsert(node)  # type: ignore[return-value]
 
     def section(
@@ -1374,12 +1482,55 @@ class Report:
         children: list[ResultNode],
         *,
         collapsed_by_default: bool = False,
+        export: Mapping[str, Any] | None = None,
     ) -> SectionNode:
         node = SectionNode(
             id=id,
             title=title,
             collapsedByDefault=collapsed_by_default,
             children=children,
+            export=_sanitize_export(export),
+        )
+        return self._upsert(node)  # type: ignore[return-value]
+
+    def data(
+        self,
+        id: str,
+        data: Mapping[str, Any] | None = None,
+        *,
+        title: str | None = None,
+        data_ref: str | None = None,
+        df: pl.DataFrame | pl.LazyFrame | None = None,
+        output_dir: str | Path | None = None,
+        export: Mapping[str, Any] | None = None,
+    ) -> DataNode:
+        """Emit a standalone invisible `DataNode` (`type: "data"`) for machine-readable results.
+
+        Keep `data` compact (scalars, structured dicts, short vectors). For large tables,
+        matrices, or posterior draws, pass `df=` to write an LZ4 Arrow IPC Feather sidecar
+        in the report's output/staging directory and set `dataRef` automatically.
+        """
+        clean_id = slug_node_id(id)
+        sanitized_data = (
+            {str(k): _sanitize_json_tree(v) for k, v in data.items()}
+            if data is not None
+            else {}
+        )
+        resolved_ref = data_ref
+        if resolved_ref is None and df is not None:
+            staging_dir = self._resolve_staging_dir(output_dir)
+            resolved_ref = _write_data_arrow_sidecar(
+                df,
+                output_dir=staging_dir,
+                node_id=clean_id,
+            )
+        node = DataNode(
+            id=clean_id,
+            title=title,
+            status="complete",
+            data=sanitized_data,
+            dataRef=resolved_ref,
+            export=_sanitize_export(export),
         )
         return self._upsert(node)  # type: ignore[return-value]
 

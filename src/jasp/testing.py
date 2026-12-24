@@ -28,6 +28,7 @@ from .module import JaspModule
 from .results import (
     ColumnOutputNode,
     CustomPlotNode,
+    DataNode,
     DatasetOutputNode,
     Report,
     ResultDocument,
@@ -94,6 +95,12 @@ class TestRunResult:
         n = self.node(node_id)
         if not isinstance(n, CustomPlotNode):
             raise TypeError(f"Node '{node_id}' is {type(n).__name__}, expected CustomPlotNode")
+        return n
+
+    def data(self, node_id: str) -> DataNode:
+        n = self.node(node_id)
+        if not isinstance(n, DataNode):
+            raise TypeError(f"Node '{node_id}' is {type(n).__name__}, expected DataNode")
         return n
 
     def output_column(self, key: str) -> pl.Series:
@@ -250,7 +257,7 @@ def assert_valid_document(doc: ResultDocument) -> ResultDocument:
                 f"(expected one of {sorted(_VEGA_LITE_SPEC_KEYS)}, got {sorted(node.spec.keys())})"
             )
 
-        # 5. Declarative data-output card invariants.
+        # 5. Declarative data-output card & invisible DataNode invariants.
         if isinstance(node, DatasetOutputNode) and node.status == "complete":
             assert node.outputKey, f"DatasetOutputNode '{node.id}' missing outputKey"
             assert node.rows >= 0 and node.cols >= 0, (
@@ -259,6 +266,10 @@ def assert_valid_document(doc: ResultDocument) -> ResultDocument:
         if isinstance(node, ColumnOutputNode) and node.status == "complete":
             assert node.outputKey, f"ColumnOutputNode '{node.id}' missing outputKey"
             assert node.columnName, f"ColumnOutputNode '{node.id}' missing columnName"
+        if isinstance(node, DataNode) and node.status == "complete":
+            assert isinstance(node.data, dict), (
+                f"DataNode '{node.id}' has non-dict data ({type(node.data).__name__})"
+            )
 
     return reloaded
 
@@ -441,10 +452,23 @@ def assert_no_leaked_tokens(
     *,
     check_ids: bool = True,
 ) -> None:
-    """Assert that no raw `jasp_enc_hex_*` D11 token leaked into user-visible fields (or `node.id`
-    when `check_ids=True`, since `ApaTable` uses `node.id` as the default CSV export filename)."""
+    """Assert that no raw `jasp_enc_hex_*` D11 token leaked into user-visible fields, `node.export`,
+    `DataNode.data`, or `node.id` (when `check_ids=True`, since `ApaTable` uses `node.id` as the
+    default CSV export filename)."""
     raw = json.loads(doc.model_dump_json()) if isinstance(doc, BaseModel) else doc
     skip = _STRUCTURAL_KEYS - {"id"} if check_ids else _STRUCTURAL_KEYS
+
+    def _walk_strict(obj: Any, path: str) -> None:
+        if isinstance(obj, str):
+            assert "jasp_enc_hex_" not in obj, f"Leaked D11 token at {path}: {obj!r}"
+        elif isinstance(obj, list):
+            for i, item in enumerate(obj):
+                _walk_strict(item, f"{path}[{i}]")
+        elif isinstance(obj, Mapping):
+            for k, v in obj.items():
+                if isinstance(k, str):
+                    assert "jasp_enc_hex_" not in k, f"Leaked D11 token in key at {path}.{k!r}"
+                _walk_strict(v, f"{path}.{k}")
 
     def _walk(obj: Any, path: str = "$") -> None:
         if isinstance(obj, str):
@@ -453,7 +477,11 @@ def assert_no_leaked_tokens(
             for i, item in enumerate(obj):
                 _walk(item, f"{path}[{i}]")
         elif isinstance(obj, Mapping):
+            is_data_node = obj.get("type") == "data"
             for k, v in obj.items():
+                if k == "export" or (is_data_node and k == "data"):
+                    _walk_strict(v, f"{path}.{k}")
+                    continue
                 if k in skip:
                     continue
                 _walk(v, f"{path}.{k}")
