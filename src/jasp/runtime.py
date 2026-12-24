@@ -19,6 +19,14 @@ from pydantic.alias_generators import to_camel
 
 from .cache import StepCache, decode_value, encode_value, hash_step_key
 from .data import Dataset, DatasetView, _RESULT_STRUCTURAL_KEYS, _TOKEN_PREFIX, _compile_token_regex
+from .options import (
+    ColumnConstraints,
+    OptionError,
+    OptionValidationError,
+    Var,
+    Vars,
+    validate_column_constraints,
+)
 from .results import LimitExceededInfo, Report, ResultDocument
 
 CachePolicy = Literal["auto", "always", "never"]
@@ -900,6 +908,13 @@ def run_analysis(
     opts_obj: Any = raw_options
     if isinstance(raw_options, dict) and opt_model is not None:
         opts_obj = opt_model.model_validate(raw_options)
+
+    if isinstance(opts_obj, BaseModel) and all_datasets:
+        validate_column_constraints(
+            opts_obj,
+            primary_dataset=primary_dataset,
+            slot_datasets=slot_datasets,
+        )
 
     decoded_on_progress: Callable[[ProgressEvent], None] | None = on_progress
     if on_progress is not None and merged_tokens:

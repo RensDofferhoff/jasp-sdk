@@ -26,14 +26,21 @@ from pathlib import Path
 from typing import Any, Callable
 
 import polars as pl
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from jasp.cache import LocalDiskCas
 from jasp.custom_plots import render_saved_plot_recipe
 from jasp.data import Dataset
 from jasp.module import JaspModule, discover_modules
+from jasp.options import OptionError, OptionValidationError
 from jasp.results import CalloutNode, NodeError, ResultDocument
-from jasp.runtime import CancelledError, ProgressEvent, StepStats, run_analysis
+from jasp.runtime import (
+    CancelledError,
+    ProgressEvent,
+    StepStats,
+    _inspect_analysis_signature,
+    run_analysis,
+)
 
 FRAME_HEADER = struct.Struct(">I")
 _TCP_URL_RE = re.compile(r"^tcp://(\[[^\]]+\]|[^:/]+):([0-9]+)$")
@@ -305,7 +312,80 @@ def _write_results_json_atomic(output_dir: str | None, results: dict[str, Any]) 
         print(f"[py-worker] WARN: failed to write results.json in {output_dir}: {exc}", file=sys.stderr, flush=True)
 
 
-def _execute_work_item_with_stats(
+def _field_alias_map(analysis_fn: Any) -> dict[str, str]:
+    spec = getattr(analysis_fn, "__jasp_analysis__", None)
+    opt_model = spec.options_model if spec is not None else None
+    if opt_model is None:
+        _, opt_model = _inspect_analysis_signature(analysis_fn)
+    if opt_model is None or not (isinstance(opt_model, type) and issubclass(opt_model, BaseModel)):
+        return {}
+    mapping: dict[str, str] = {}
+    for fname, finfo in opt_model.model_fields.items():
+        if isinstance(finfo.alias, str) and finfo.alias:
+            mapping[fname] = finfo.alias
+        elif isinstance(finfo.validation_alias, str) and finfo.validation_alias:
+            mapping[fname] = finfo.validation_alias
+        else:
+            mapping[fname] = fname
+    return mapping
+
+
+def _pydantic_validation_option_errors(
+    exc: ValidationError,
+    analysis_fn: Any,
+    datasets: list[Dataset],
+) -> list[dict[str, Any]]:
+    alias_map = _field_alias_map(analysis_fn)
+    out: list[dict[str, Any]] = []
+    for err in exc.errors():
+        loc = err.get("loc") or ()
+        top_opt = alias_map.get(str(loc[0]), str(loc[0])) if loc else None
+        ctx = err.get("ctx")
+        inner = ctx.get("error") if isinstance(ctx, dict) else None
+        if isinstance(inner, OptionValidationError) and inner.errors:
+            for item in inner.errors:
+                out.append(
+                    OptionError(
+                        option=item.option or top_opt or "",
+                        message=_decode_error_across_datasets(item.message, datasets),
+                        variable=(
+                            _decode_error_across_datasets(item.variable, datasets)
+                            if item.variable is not None
+                            else None
+                        ),
+                        code=item.code,
+                    ).to_wire_dict()
+                )
+            continue
+        if top_opt is not None:
+            raw_msg = str(err.get("msg") or str(exc))
+            err_type = err.get("type")
+            out.append(
+                OptionError(
+                    option=top_opt,
+                    message=_decode_error_across_datasets(raw_msg, datasets),
+                    code=str(err_type) if err_type else None,
+                ).to_wire_dict()
+            )
+    return out
+
+
+def _build_result_payload(
+    status: str,
+    results_dict: dict[str, Any],
+    *,
+    data_outputs: dict[str, Any] | None = None,
+    option_errors: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    result_payload: dict[str, Any] = {"results": results_dict}
+    if status == "complete" and data_outputs is not None:
+        result_payload["data_outputs"] = data_outputs
+    if status == "validationError" and option_errors:
+        result_payload["option_errors"] = option_errors
+    return result_payload
+
+
+def _execute_work_item_full(
     work: dict[str, Any],
     modules: dict[str, JaspModule],
     *,
@@ -315,8 +395,16 @@ def _execute_work_item_with_stats(
     use_cache: bool = True,
     cas_root: Path | None = None,
     post_mortem: bool = False,
-) -> tuple[str, dict[str, Any], str, StepStats | None, dict[str, Any] | None]:
-    """Execute one orchestrator `work` envelope and return `(status, results_dict, module_version, stats, data_outputs)`."""
+) -> tuple[
+    str,
+    dict[str, Any],
+    str,
+    StepStats | None,
+    dict[str, Any] | None,
+    list[dict[str, Any]] | None,
+]:
+    """Execute one orchestrator `work` envelope and return
+    `(status, results_dict, module_version, stats, data_outputs, option_errors)`."""
     payload = work.get("payload") or {}
     mod_name = str(payload.get("module") or "")
     analysis_name = str(payload.get("analysis") or "")
@@ -333,12 +421,20 @@ def _execute_work_item_with_stats(
             req_ver,
             None,
             None,
+            None,
         )
 
     try:
         analysis_fn = mod.get_analysis(analysis_name)
     except KeyError as exc:
-        return ("fatalError", _error_document(analysis_name or "Error", str(exc)), mod.version, None, None)
+        return (
+            "fatalError",
+            _error_document(analysis_name or "Error", str(exc)),
+            mod.version,
+            None,
+            None,
+            None,
+        )
 
     cas: LocalDiskCas | None = None
     scratch_dir = Path(output_dir) if output_dir else Path.cwd()
@@ -388,7 +484,7 @@ def _execute_work_item_with_stats(
             output_dir=output_dir,
         )
         doc_dict = _doc_to_wire_dict(out.document)
-        return ("complete", doc_dict, mod.version, out.stats, out.data_outputs)
+        return ("complete", doc_dict, mod.version, out.stats, out.data_outputs, None)
     except CancelledError:
         return (
             "aborted",
@@ -396,13 +492,56 @@ def _execute_work_item_with_stats(
             mod.version,
             None,
             None,
+            None,
         )
-    except (ValidationError, ValueError, KeyError) as exc:
+    except OptionValidationError as exc:
+        ds_list = list(resolved_datasets.values())
+        decoded_errors = [
+            OptionError(
+                option=err.option,
+                message=_decode_error_across_datasets(err.message, ds_list),
+                variable=(
+                    _decode_error_across_datasets(err.variable, ds_list)
+                    if err.variable is not None
+                    else None
+                ),
+                code=err.code,
+            )
+            for err in exc.errors
+        ]
+        wire_option_errors = [e.to_wire_dict() for e in decoded_errors]
+        msg = (
+            "\n".join(e.message for e in decoded_errors)
+            if decoded_errors
+            else _decode_error_across_datasets(str(exc), ds_list)
+        )
+        return (
+            "validationError",
+            _error_document(analysis_name or "Validation Error", msg, severity="warning"),
+            mod.version,
+            None,
+            None,
+            wire_option_errors or None,
+        )
+    except ValidationError as exc:
+        ds_list = list(resolved_datasets.values())
+        wire_option_errors = _pydantic_validation_option_errors(exc, analysis_fn, ds_list)
+        msg = _decode_error_across_datasets(str(exc), ds_list)
+        return (
+            "validationError",
+            _error_document(analysis_name or "Validation Error", msg, severity="warning"),
+            mod.version,
+            None,
+            None,
+            wire_option_errors or None,
+        )
+    except (ValueError, KeyError) as exc:
         msg = _decode_error_across_datasets(str(exc), list(resolved_datasets.values()))
         return (
             "validationError",
             _error_document(analysis_name or "Validation Error", msg, severity="warning"),
             mod.version,
+            None,
             None,
             None,
         )
@@ -419,7 +558,33 @@ def _execute_work_item_with_stats(
             mod.version,
             None,
             None,
+            None,
         )
+
+
+def _execute_work_item_with_stats(
+    work: dict[str, Any],
+    modules: dict[str, JaspModule],
+    *,
+    cancel_event: threading.Event,
+    on_progress: Any = None,
+    on_partial_results: Any = None,
+    use_cache: bool = True,
+    cas_root: Path | None = None,
+    post_mortem: bool = False,
+) -> tuple[str, dict[str, Any], str, StepStats | None, dict[str, Any] | None]:
+    """Execute one orchestrator `work` envelope and return `(status, results_dict, module_version, stats, data_outputs)`."""
+    status, results_dict, mod_ver, stats, data_outputs, _option_errors = _execute_work_item_full(
+        work,
+        modules,
+        cancel_event=cancel_event,
+        on_progress=on_progress,
+        on_partial_results=on_partial_results,
+        use_cache=use_cache,
+        cas_root=cas_root,
+        post_mortem=post_mortem,
+    )
+    return status, results_dict, mod_ver, stats, data_outputs
 
 
 def execute_plot_render_item(
@@ -498,6 +663,41 @@ def execute_plot_render_item(
         )
 
 
+def execute_work_item_payload(
+    work: dict[str, Any],
+    modules: dict[str, JaspModule],
+    *,
+    cancel_event: threading.Event,
+    on_progress: Any = None,
+    on_partial_results: Any = None,
+    use_cache: bool = True,
+    cas_root: Path | None = None,
+    post_mortem: bool = False,
+) -> tuple[str, dict[str, Any], str]:
+    """Execute one orchestrator `work` envelope and return `(status, wire_payload, module_version)`.
+
+    `wire_payload` matches the exact `result.payload` sent over NNG (`results`, plus optional
+    `data_outputs` on `"complete"` and `option_errors` on `"validationError"`).
+    """
+    status, results_dict, mod_ver, _stats, data_outputs, option_errors = _execute_work_item_full(
+        work,
+        modules,
+        cancel_event=cancel_event,
+        on_progress=on_progress,
+        on_partial_results=on_partial_results,
+        use_cache=use_cache,
+        cas_root=cas_root,
+        post_mortem=post_mortem,
+    )
+    payload = _build_result_payload(
+        status,
+        results_dict,
+        data_outputs=data_outputs,
+        option_errors=option_errors,
+    )
+    return status, payload, mod_ver
+
+
 def execute_work_item(
     work: dict[str, Any],
     modules: dict[str, JaspModule],
@@ -510,7 +710,7 @@ def execute_work_item(
     post_mortem: bool = False,
 ) -> tuple[str, dict[str, Any], str]:
     """Execute one orchestrator `work` envelope and return `(status, results_dict, module_version)`."""
-    status, results_dict, mod_ver, _stats, _data_outputs = _execute_work_item_with_stats(
+    status, results_dict, mod_ver, _stats, _data_outputs, _option_errors = _execute_work_item_full(
         work,
         modules,
         cancel_event=cancel_event,
@@ -1007,8 +1207,16 @@ def run_worker(
 
                     stats: StepStats | None = None
                     data_outputs: dict[str, Any] | None = None
+                    option_errors: list[dict[str, Any]] | None = None
                     try:
-                        status, results_dict, mod_ver, stats, data_outputs = _execute_work_item_with_stats(
+                        (
+                            status,
+                            results_dict,
+                            mod_ver,
+                            stats,
+                            data_outputs,
+                            option_errors,
+                        ) = _execute_work_item_full(
                             work,
                             all_modules,
                             cancel_event=cancel_event,
@@ -1043,13 +1251,17 @@ def run_worker(
                         status = "aborted"
                         results_dict = {"title": "aborted", "errorMessage": "The analysis was aborted."}
                         data_outputs = None
+                        option_errors = None
 
                     if status != "aborted":
                         _write_results_json_atomic(work.get("output_dir"), results_dict)
 
-                    result_payload: dict[str, Any] = {"results": results_dict}
-                    if status == "complete" and data_outputs is not None:
-                        result_payload["data_outputs"] = data_outputs
+                    result_payload = _build_result_payload(
+                        status,
+                        results_dict,
+                        data_outputs=data_outputs,
+                        option_errors=option_errors,
+                    )
 
                     terminal: dict[str, Any] = {
                         "v": 1,

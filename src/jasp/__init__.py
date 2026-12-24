@@ -33,6 +33,13 @@ from .custom_plots import (
 )
 from .formula import eval_formula, parse_formula_num, raw_formula_str
 from .module import JaspModule, discover_modules
+from .options import (
+    ColumnConstraints,
+    OptionError,
+    OptionValidationError,
+    Var,
+    Vars,
+)
 from .results import (
     ArtifactNode,
     AxisEditPatch,
@@ -112,6 +119,7 @@ __all__ = [
     "CancelledError",
     "CodeNode",
     "Column",
+    "ColumnConstraints",
     "ColumnFormatKind",
     "ColumnFormatSpec",
     "ColumnMeta",
@@ -134,6 +142,8 @@ __all__ = [
     "LegendEditPatch",
     "LimitExceededInfo",
     "LocalDiskCas",
+    "OptionError",
+    "OptionValidationError",
     "OptionsModel",
     "OutputPreviewTable",
     "PlotEditPatch",
@@ -160,6 +170,8 @@ __all__ = [
     "TableNode",
     "TextNode",
     "ThemeSpec",
+    "Var",
+    "Vars",
     "VegaLitePlotNode",
     "analysis",
     "attach_dev_session",
