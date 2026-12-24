@@ -233,6 +233,39 @@ def my_analysis(data: jasp.Dataset, opts: MyOptions) -> jasp.Report:
 - **Multi-tab UIs (e.g. Plot Builder):** Loop over `opts.plot_tabs` outside a per-tab `@jasp.step(data.select(tab_cols), tab_spec)` — editing Tab 2 never recomputes Tab 1, and stripping UI-only fields (like auto-numbered `"Plot 1"`/`"Plot 2"` tab titles) keeps later tabs cached even if an earlier tab is deleted.
 - **Avoid monolithic steps:** Do **not** pass the entire `opts` object or a whole list/tab array into one `@jasp.step` that loops internally, or changing any single element will invalidate the whole step.
 
+### Emitting Invisible Machine-Readable Data (`export=` & `report.data()`)
+
+To make structured summaries available to NEO R Syntax (`jasp`), Autostat Report scripts, and AI/MCP tools without rendering extra UI clutter, emit invisible payloads on any node (`export={...}`) or as standalone `DataNode`s (`report.data(...)`):
+
+```python
+# 1. Attach plot/table summary metadata directly to the node that computed it:
+report.plot(
+    "raincloud",
+    f"{dep_label} by {grp_label}",
+    chart,
+    export={
+        "variable": dep_label,   # always use data.display_name(), never raw D11 tokens
+        "group": grp_label,
+        "meanDiff": fit["diff"],
+        "pValue": fit["p"],
+    },
+)
+
+# 2. Emit analysis-wide state (not tied to any single plot/table) as a DataNode:
+report.data(
+    "assumptions",
+    data={"normality_violated": False, "recommended_test": "welch"},
+)
+
+# 3. For large tables, matrices, or posterior draws, pass `df=` to auto-write
+#    an LZ4 Arrow IPC sidecar (`dataRef`) instead of bloating `results.json`:
+report.data("posterior_draws", data={"n_draws": draws_df.height}, df=draws_df)
+```
+
+- `@jasp/results-ui` and HTML/APA exports ignore both `export` and `DataNode`, while `results.json` and `.jasp` v7 preserve them verbatim.
+- Keep inline JSON compact (`<= ~100 KB`); IEEE-754 special floats (`NaN`, `±Inf`) are sanitized automatically, and `assert_no_leaked_tokens(doc, check_ids=True)` validates `export` and `DataNode.data` for leaked D11 tokens.
+- In unit tests, inspect them with `r1.plot("raincloud").export` and `r1.data("assumptions").data`.
+
 ---
 
 ## 4. How Plotting Works (`jasp-graphs` + `@jasp/results-ui`)
