@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
@@ -26,6 +27,311 @@ _EMBEDDED_TOKEN_RE = re.compile(
 _SAFE_SLUG_CHARS_RE = re.compile(r"[^A-Za-z0-9_\-]+")
 _VIEW_FORMAT_VERSION = "av2"
 _DATASET_FORMAT_VERSION = "ds2"
+_VALID_MEASURES = frozenset({"scale", "ordinal", "nominal"})
+_VALID_SEMANTICS = frozenset({"currency", "percent", "fixed", "scientific", "unit"})
+_DS2_ARROW_TYPE_TO_WIRE: dict[str, str] = {
+    "float64": "float64",
+    "double": "float64",
+    "float": "float64",
+    "float32": "float64",
+    "int64": "int64",
+    "int32": "int64",
+    "int16": "int64",
+    "int8": "int64",
+    "uint64": "int64",
+    "uint32": "int64",
+    "integer": "int64",
+    "decimal128": "decimal",
+    "decimal256": "decimal",
+    "decimal": "decimal",
+    "date32": "date",
+    "date64": "date",
+    "date": "date",
+    "timestamp": "datetime",
+    "datetime": "datetime",
+    "time64": "time",
+    "time32": "time",
+    "time": "time",
+    "duration": "duration",
+    "boolean": "boolean",
+    "bool": "boolean",
+    "dictionary": "categorical",
+    "categorical": "categorical",
+    "utf8": "text",
+    "large_utf8": "text",
+    "string": "text",
+    "text": "text",
+}
+
+
+@dataclass(frozen=True)
+class ColumnMeta:
+    """Three-axis column descriptor (physical Arrow store, semantic format, measurement level)."""
+
+    name: str
+    display_name: str
+    measure: str                      # "scale" | "ordinal" | "nominal"
+    data_type: str                    # "float64" | "int64" | "decimal" | "date" | "datetime" | "time" | "duration" | "boolean" | "categorical" | "text"
+    semantic: str | None = None       # "currency" | "percent" | "fixed" | "scientific" | "unit"
+    currency_code: str | None = None
+    timezone: str | None = None
+    decimals: int | None = None
+    decimal_scale: int | None = None
+    duration_unit: str | None = None
+    unit_label: str | None = None
+    date_format: str | None = None
+
+
+def _default_measure_for_data_type(data_type: str, *, ordered_dict: bool = False) -> str:
+    if data_type == "categorical":
+        return "ordinal" if ordered_dict else "nominal"
+    if data_type in ("boolean", "text"):
+        return "nominal"
+    return "scale"
+
+
+def _normalize_measure(raw: Any) -> str | None:
+    if isinstance(raw, str):
+        val = raw.strip().lower()
+        if val in _VALID_MEASURES:
+            return val
+    return None
+
+
+def _normalize_semantic(raw: Any) -> str | None:
+    if isinstance(raw, str):
+        val = raw.strip().lower()
+        if val in _VALID_SEMANTICS:
+            return val
+    return None
+
+
+def _normalize_nonempty_str(raw: Any) -> str | None:
+    if isinstance(raw, str):
+        val = raw.strip()
+        if val:
+            return val
+    return None
+
+
+def _normalize_nonneg_int(raw: Any) -> int | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        return raw if raw >= 0 else None
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s:
+            try:
+                v = int(s)
+                return v if v >= 0 else None
+            except ValueError:
+                return None
+    return None
+
+
+def _normalize_int(raw: Any) -> int | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s:
+            try:
+                return int(s)
+            except ValueError:
+                return None
+    return None
+
+
+def _classify_pyarrow_type(t: pa.DataType) -> tuple[str, int | None, str | None, bool]:
+    """Return `(data_type, decimal_scale, arrow_tz, ordered_dict)` for an Arrow DataType."""
+    if pa.types.is_floating(t):
+        return ("float64", None, None, False)
+    if pa.types.is_integer(t):
+        return ("int64", None, None, False)
+    if pa.types.is_decimal(t):
+        return ("decimal", int(t.scale), None, False)
+    if pa.types.is_date(t):
+        return ("date", None, None, False)
+    if pa.types.is_timestamp(t):
+        tz = str(t.tz).strip() if getattr(t, "tz", None) else None
+        return ("datetime", None, tz or None, False)
+    if pa.types.is_time(t):
+        return ("time", None, None, False)
+    if pa.types.is_duration(t):
+        return ("duration", None, None, False)
+    if pa.types.is_boolean(t):
+        return ("boolean", None, None, False)
+    if pa.types.is_dictionary(t):
+        return ("categorical", None, None, bool(getattr(t, "ordered", False)))
+    if (
+        pa.types.is_string(t)
+        or pa.types.is_large_string(t)
+        or (hasattr(pa.types, "is_string_view") and pa.types.is_string_view(t))
+    ):
+        return ("text", None, None, False)
+    return ("text", None, None, False)
+
+
+def _decode_field_metadata(field: pa.Field) -> dict[str, str]:
+    if not field.metadata:
+        return {}
+    return {
+        k.decode("utf-8", errors="replace"): v.decode("utf-8", errors="replace")
+        for k, v in field.metadata.items()
+    }
+
+
+def _column_meta_from_arrow_field(
+    field: pa.Field,
+    *,
+    name_override: str | None = None,
+    display_name_override: str | None = None,
+    measure_override: str | None = None,
+    entry_overrides: dict[str, Any] | None = None,
+) -> ColumnMeta:
+    meta = _decode_field_metadata(field)
+    ov = entry_overrides or {}
+    # `av2` manifests carry authoritative `jasp:*` metadata in `entry["metadata"]`,
+    # which is essential for zero-copy hardlinked `ds2` base blobs (`bg_*.arrow`) whose
+    # raw Arrow fields omit `jasp:*` field metadata so metadata flips stay manifest-only.
+    raw_ov_meta = ov.get("metadata")
+    if isinstance(raw_ov_meta, dict):
+        for mk, mv in raw_ov_meta.items():
+            if isinstance(mk, str) and isinstance(mv, str):
+                meta[mk] = mv
+
+    name = name_override or field.name
+    display_name = (
+        display_name_override
+        or _normalize_nonempty_str(meta.get("jasp:display_name"))
+        or name
+    )
+
+    data_type, decimal_scale, arrow_tz, ordered_dict = _classify_pyarrow_type(field.type)
+    if decimal_scale is None:
+        decimal_scale = _normalize_int(ov.get("decimal_scale"))
+
+    measure = (
+        _normalize_measure(meta.get("jasp:measure"))
+        or _normalize_measure(meta.get("jasp:type"))
+        or _normalize_measure(measure_override)
+        or _default_measure_for_data_type(data_type, ordered_dict=ordered_dict)
+    )
+    semantic = _normalize_semantic(meta.get("jasp:semantic")) or _normalize_semantic(ov.get("semantic"))
+
+    raw_cc = _normalize_nonempty_str(meta.get("jasp:currency_code")) or _normalize_nonempty_str(
+        ov.get("currency_code")
+    )
+    currency_code = raw_cc.upper() if raw_cc else None
+
+    timezone = (
+        _normalize_nonempty_str(meta.get("jasp:timezone"))
+        or _normalize_nonempty_str(ov.get("timezone"))
+        or arrow_tz
+    )
+    decimals = _normalize_nonneg_int(meta.get("jasp:decimals"))
+    if decimals is None:
+        decimals = _normalize_nonneg_int(ov.get("decimals"))
+
+    raw_du = _normalize_nonempty_str(meta.get("jasp:duration_unit")) or _normalize_nonempty_str(
+        ov.get("duration_unit")
+    )
+    duration_unit = raw_du.lower() if raw_du else None
+
+    unit_label = (
+        _normalize_nonempty_str(meta.get("jasp:unit"))
+        or _normalize_nonempty_str(meta.get("jasp:unit_label"))
+        or _normalize_nonempty_str(ov.get("unit_label"))
+        or _normalize_nonempty_str(ov.get("unit"))
+    )
+    date_format = _normalize_nonempty_str(meta.get("jasp:date_format")) or _normalize_nonempty_str(
+        ov.get("date_format")
+    )
+
+    return ColumnMeta(
+        name=name,
+        display_name=display_name,
+        measure=measure,
+        data_type=data_type,
+        semantic=semantic,
+        currency_code=currency_code,
+        timezone=timezone,
+        decimals=decimals,
+        decimal_scale=decimal_scale,
+        duration_unit=duration_unit,
+        unit_label=unit_label,
+        date_format=date_format,
+    )
+
+
+def _column_meta_from_ds2_entry(entry: dict[str, Any]) -> ColumnMeta:
+    extra = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}
+    phys = str(entry["name"])
+    disp = (
+        _normalize_nonempty_str(entry.get("display_name"))
+        or _normalize_nonempty_str(extra.get("jasp:display_name"))
+        or phys
+    )
+
+    raw_atype = str(entry.get("arrow_type") or entry.get("data_type") or "").strip().lower()
+    data_type = _DS2_ARROW_TYPE_TO_WIRE.get(raw_atype, "float64")
+    ordered_dict = bool(entry.get("blob_dict_ordered", False))
+
+    measure = (
+        _normalize_measure(entry.get("level"))
+        or _normalize_measure(entry.get("measure"))
+        or _normalize_measure(entry.get("type"))
+        or _normalize_measure(extra.get("jasp:measure"))
+        or _normalize_measure(extra.get("jasp:type"))
+        or _default_measure_for_data_type(data_type, ordered_dict=ordered_dict)
+    )
+    semantic = _normalize_semantic(entry.get("semantic")) or _normalize_semantic(
+        extra.get("jasp:semantic")
+    )
+    raw_cc = _normalize_nonempty_str(entry.get("currency_code")) or _normalize_nonempty_str(
+        extra.get("jasp:currency_code")
+    )
+    currency_code = raw_cc.upper() if raw_cc else None
+
+    timezone = _normalize_nonempty_str(entry.get("timezone")) or _normalize_nonempty_str(
+        extra.get("jasp:timezone")
+    )
+    decimals = _normalize_nonneg_int(entry.get("decimals"))
+    if decimals is None:
+        decimals = _normalize_nonneg_int(extra.get("jasp:decimals"))
+    decimal_scale = _normalize_int(entry.get("decimal_scale"))
+
+    raw_du = _normalize_nonempty_str(entry.get("duration_unit")) or _normalize_nonempty_str(
+        extra.get("jasp:duration_unit")
+    )
+    duration_unit = raw_du.lower() if raw_du else None
+
+    unit_label = (
+        _normalize_nonempty_str(entry.get("unit_label"))
+        or _normalize_nonempty_str(entry.get("unit"))
+        or _normalize_nonempty_str(extra.get("jasp:unit"))
+    )
+    date_format = _normalize_nonempty_str(entry.get("date_format")) or _normalize_nonempty_str(
+        extra.get("jasp:date_format")
+    )
+
+    return ColumnMeta(
+        name=phys,
+        display_name=disp,
+        measure=measure,
+        data_type=data_type,
+        semantic=semantic,
+        currency_code=currency_code,
+        timezone=timezone,
+        decimals=decimals,
+        decimal_scale=decimal_scale,
+        duration_unit=duration_unit,
+        unit_label=unit_label,
+        date_format=date_format,
+    )
 
 # Structural keys in `ResultDocument` JSON that must stay encoded/path-safe/stable.
 _RESULT_STRUCTURAL_KEYS: frozenset[str] = frozenset(
@@ -110,8 +416,9 @@ def factor_levels(series: pl.Series, *, observed_only: bool = True) -> list[str]
 
     Preserves explicit JASP / Arrow dictionary order when `series` has `pl.Enum` dtype
     (automatically produced by `jasp.Dataset` for Arrow Dictionary factor columns), sorts
-    numeric columns numerically (`1, 2, 10` rather than `"1", "10", "2"`), and falls back to
-    alphabetical order for plain string / unordered `pl.Categorical` columns.
+    numeric, boolean, and temporal (`Date`, `Datetime`, `Time`, `Duration`) columns in
+    native ascending order, and falls back to alphabetical order for plain string /
+    unordered `pl.Categorical` columns.
     """
     dtype = series.dtype
     if isinstance(dtype, pl.Enum):
@@ -126,7 +433,9 @@ def factor_levels(series: pl.Series, *, observed_only: bool = True) -> list[str]
         clean = clean.drop_nans()
     if clean.len() == 0:
         return []
-    if dtype.is_numeric() or dtype == pl.Boolean:
+    if isinstance(dtype, pl.Duration):
+        return [str(v) for v in clean.unique().sort().to_list()]
+    if dtype.is_numeric() or dtype == pl.Boolean or dtype.is_temporal():
         return [str(v) for v in clean.unique().sort().cast(pl.String).to_list()]
     return sorted(str(v) for v in clean.cast(pl.String).unique().to_list())
 
@@ -143,7 +452,10 @@ def factor_codes(
     lvls = [str(lv) for lv in levels] if levels is not None else factor_levels(series, observed_only=True)
     idx_map = {lv: i for i, lv in enumerate(lvls)}
     s = series.fill_nan(None) if series.dtype.is_float() else series
-    str_vals = s.cast(pl.String).to_list()
+    if isinstance(s.dtype, pl.Duration):
+        str_vals = [str(v) if v is not None else None for v in s.to_list()]
+    else:
+        str_vals = s.cast(pl.String).to_list()
     codes = [idx_map.get(v) if v is not None else None for v in str_vals]
     return lvls, codes
 
@@ -392,10 +704,12 @@ class DatasetFingerprints(BaseModel):
     num_rows: int | None = None
     base_rows: int | None = None
     base_row_rev: int | None = None
+    column_metas: dict[str, ColumnMeta] = Field(default_factory=dict)
 
     _token_regex: re.Pattern[str] | None = PrivateAttr(default=None)
     _token_regex_ready: bool = PrivateAttr(default=False)
     _dict_levels_cache: dict[tuple[str, str], list[str] | None] = PrivateAttr(default_factory=dict)
+    _av2_col_entries: dict[str, dict[str, Any]] = PrivateAttr(default_factory=dict)
 
     @classmethod
     def _from_ds2_manifest(
@@ -422,6 +736,7 @@ class DatasetFingerprints(BaseModel):
         column_blob_cols: dict[str, str] = {}
         ordered_fields: list[str] = []
         phys_hashes: dict[str, str] = {}
+        column_metas: dict[str, ColumnMeta] = {}
 
         for entry in raw_cols:
             phys = str(entry["name"])
@@ -434,6 +749,7 @@ class DatasetFingerprints(BaseModel):
             column_blob_cols[phys] = blob_col
             ordered_fields.append(phys)
             alias[phys] = phys
+            column_metas[phys] = _column_meta_from_ds2_entry(entry)
 
             disp_raw = entry.get("display_name")
             if isinstance(disp_raw, str) and disp_raw:
@@ -494,6 +810,7 @@ class DatasetFingerprints(BaseModel):
             num_rows=num_rows,
             base_rows=num_rows,
             base_row_rev=base_row_rev,
+            column_metas=column_metas,
         )
 
     @classmethod
@@ -528,6 +845,7 @@ class DatasetFingerprints(BaseModel):
         column_paths: dict[str, str] = {}
         column_blob_cols: dict[str, str] = {}
         ordered_fields: list[str] = []
+        av2_entries: dict[str, dict[str, Any]] = {}
 
         for entry in raw_cols:
             phys = str(entry["field"])
@@ -539,6 +857,7 @@ class DatasetFingerprints(BaseModel):
             column_blob_cols[phys] = blob_col
             ordered_fields.append(phys)
             alias[phys] = phys
+            av2_entries[phys] = entry
 
             raw_cast = entry.get("as")
             cast_as = (
@@ -621,7 +940,7 @@ class DatasetFingerprints(BaseModel):
         raw_base_row_rev = manifest.get("base_row_rev")
         base_row_rev = int(raw_base_row_rev) if isinstance(raw_base_row_rev, (int, float)) else None
 
-        return cls(
+        fp = cls(
             dataset_id=dataset_id,
             row_structure_hash=row_h,
             filter_hash=filter_hash,
@@ -638,6 +957,8 @@ class DatasetFingerprints(BaseModel):
             base_rows=base_rows,
             base_row_rev=base_row_rev,
         )
+        fp._av2_col_entries = av2_entries
+        return fp
 
     @classmethod
     def from_arrow_file(
@@ -670,6 +991,11 @@ class DatasetFingerprints(BaseModel):
             reader = pa_ipc.open_file(source)
             schema = reader.schema
             alias, token_to_display, base_row_col = _extract_arrow_column_mapping(schema)
+            column_metas: dict[str, ColumnMeta] = {}
+            for field in schema:
+                if field.name == base_row_col:
+                    continue
+                column_metas[field.name] = _column_meta_from_arrow_field(field)
 
             row_h: str | None = None
             phys_hashes: dict[str, str] | None = None
@@ -753,10 +1079,38 @@ class DatasetFingerprints(BaseModel):
             num_rows=num_rows,
             base_rows=num_rows,
             base_row_rev=base_row_rev,
+            column_metas=column_metas,
         )
 
     def resolve_physical(self, column: str) -> str:
         return self.column_aliases.get(column, column)
+
+    def column_meta(self, column: str) -> ColumnMeta:
+        """Return three-axis `ColumnMeta` for `column` (accepting storage token or display name)."""
+        phys = self.resolve_physical(column)
+        cached = self.column_metas.get(phys)
+        if cached is not None:
+            return cached
+        blob_path = self.column_paths.get(phys)
+        blob_col = self.column_blob_cols.get(phys)
+        if blob_path and blob_col:
+            entry = self._av2_col_entries.get(phys, {})
+            with pa.memory_map(blob_path, "r") as source:
+                schema = pa_ipc.open_file(source).schema
+            idx = _resolve_blob_col_index(schema, blob_col, blob_path)
+            field = schema.field(idx)
+            disp = self.display_name(phys)
+            raw_as = entry.get("as")
+            meta = _column_meta_from_arrow_field(
+                field,
+                name_override=phys,
+                display_name_override=disp if disp != phys else None,
+                measure_override=raw_as if isinstance(raw_as, str) else None,
+                entry_overrides=entry,
+            )
+            self.column_metas[phys] = meta
+            return meta
+        raise KeyError(f"Column '{column}' not found in dataset '{self.dataset_id}'")
 
     def resolve_cast(self, column: str, cast: str) -> str:
         """Return the pre-cast `av2` field for `(column, cast)` when bare `column` would resolve elsewhere.
@@ -999,6 +1353,16 @@ class DatasetView:
         """Decode any known D11 column tokens embedded in `text`."""
         return self._fingerprints.decode_text(text)
 
+    def column_meta(self, column: str) -> ColumnMeta:
+        """Return three-axis `ColumnMeta` for a projected column (accepting token or display name)."""
+        phys = self._fingerprints.resolve_physical(column)
+        allowed_phys = {self._fingerprints.resolve_physical(c) for c in self._columns}
+        if column not in self._columns and phys not in allowed_phys:
+            raise PermissionError(
+                f"Cannot inspect column_meta('{column}') outside projected DatasetView {list(self._columns)}"
+            )
+        return self._fingerprints.column_meta(column)
+
     def select(self, columns: Iterable[str]) -> "DatasetView":
         """Narrow this view further; attempting to access columns outside this view raises PermissionError."""
         req = list(columns)
@@ -1238,6 +1602,10 @@ class Dataset:
     def decode_result_tree(self, obj: Any, *, in_place: bool = False) -> Any:
         """Recursively decode known D11 column tokens in an outgoing result JSON tree."""
         return self._fingerprints.decode_result_tree(obj, in_place=in_place)
+
+    def column_meta(self, column: str) -> ColumnMeta:
+        """Return three-axis `ColumnMeta` for `column` (accepting storage token or display name)."""
+        return self._fingerprints.column_meta(column)
 
     def select(self, columns: Iterable[str]) -> DatasetView:
         """Create an enforced DatasetView restricted to `columns` (enables column-granular caching)."""

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import datetime
+import decimal
 import io
 import json
 import math
@@ -13,7 +15,7 @@ import sys
 import tempfile
 from typing import Annotated, Any, Callable, Iterator, Literal, Mapping, Sequence, Union
 
-from pydantic import BaseModel, ConfigDict, Discriminator, Field, Tag
+from pydantic import AliasChoices, BaseModel, ConfigDict, Discriminator, Field, Tag
 
 from .custom_plots import (
     CustomPlotRecipeSpec,
@@ -21,23 +23,143 @@ from .custom_plots import (
     get_registered_plot_recipe,
     persist_and_render_initial_recipe,
 )
-from .data import slug_node_id
+from .data import ColumnMeta, slug_node_id
 
 NodeStatus = Literal["pending", "running", "complete", "error"]
 ColumnType = Literal["string", "int", "number", "pvalue", "percent", "boolean"]
+ColumnFormatKind = Literal[
+    "general",
+    "currency",
+    "percent",
+    "fixed",
+    "scientific",
+    "unit",
+    "date",
+    "datetime",
+    "time",
+    "duration",
+    "boolean",
+]
+DurationUnit = Literal["auto", "ms", "s", "min", "h", "d"]
 MeasureType = Literal["scale", "ordinal", "nominal"]
 CollisionPolicy = Literal["disambiguate", "error"]
 OutputCommitMode = Literal["auto", "manual"]
 
+_VALID_DURATION_UNITS: frozenset[str] = frozenset({"auto", "ms", "s", "min", "h", "d"})
+
+# Canonical ISO 4217 currency symbols (mirrored from jasp_arrow_meta/src/types.rs).
+_ISO_4217_SYMBOLS: dict[str, str] = {
+    "AED": "د.إ",
+    "AFN": "؋",
+    "ALL": "L",
+    "AMD": "֏",
+    "ARS": "$",
+    "AUD": "A$",
+    "AZN": "₼",
+    "BAM": "KM",
+    "BDT": "৳",
+    "BGN": "лв",
+    "BHD": ".د.ب",
+    "BOB": "Bs.",
+    "BRL": "R$",
+    "CAD": "CA$",
+    "CHF": "CHF",
+    "CLP": "$",
+    "CNY": "¥",
+    "COP": "$",
+    "CRC": "₡",
+    "CZK": "Kč",
+    "DKK": "kr",
+    "DOP": "RD$",
+    "DZD": "د.ج",
+    "EGP": "E£",
+    "ETB": "Br",
+    "EUR": "€",
+    "GBP": "£",
+    "GEL": "₾",
+    "GHS": "₵",
+    "GTQ": "Q",
+    "HKD": "HK$",
+    "HUF": "Ft",
+    "IDR": "Rp",
+    "ILS": "₪",
+    "INR": "₹",
+    "IQD": "ع.د",
+    "IRR": "﷼",
+    "ISK": "kr",
+    "JMD": "J$",
+    "JOD": "JD",
+    "JPY": "¥",
+    "KES": "KSh",
+    "KRW": "₩",
+    "KWD": "د.ك",
+    "KZT": "₸",
+    "LBP": "L£",
+    "LKR": "Rs",
+    "MAD": "د.م.",
+    "MDL": "L",
+    "MKD": "ден",
+    "MMK": "K",
+    "MNT": "₮",
+    "MXN": "MX$",
+    "MYR": "RM",
+    "NGN": "₦",
+    "NOK": "kr",
+    "NPR": "रू",
+    "NZD": "NZ$",
+    "OMR": "ر.ع.",
+    "PAB": "B/.",
+    "PEN": "S/",
+    "PHP": "₱",
+    "PKR": "₨",
+    "PLN": "zł",
+    "PYG": "₲",
+    "QAR": "ر.ق",
+    "RON": "lei",
+    "RSD": "дин.",
+    "RUB": "₽",
+    "SAR": "﷼",
+    "SEK": "kr",
+    "SGD": "S$",
+    "THB": "฿",
+    "TND": "د.ت",
+    "TRY": "₺",
+    "TWD": "NT$",
+    "TZS": "TSh",
+    "UAH": "₴",
+    "UGX": "USh",
+    "USD": "$",
+    "UYU": "$U",
+    "UZS": "so'm",
+    "VND": "₫",
+    "XAF": "FCFA",
+    "XOF": "CFA",
+    "ZAR": "R",
+}
+
 
 def _normalize_cell(val: Any) -> Any:
-    """Normalize IEEE special floats (NaN/Inf/-Inf) into JSON-safe sentinel strings."""
+    """Normalize IEEE special floats, decimals, and temporal values into JSON-safe table cells."""
     if isinstance(val, float):
         if math.isnan(val):
             return "NaN"
         if math.isinf(val):
             return "Inf" if val > 0 else "-Inf"
         return val
+    if isinstance(val, decimal.Decimal):
+        if val.is_nan():
+            return "NaN"
+        if val.is_infinite():
+            return "Inf" if val > 0 else "-Inf"
+        return float(val)
+    if isinstance(val, datetime.datetime):
+        return val.isoformat()
+    if isinstance(val, datetime.date):
+        return val.isoformat()
+    if isinstance(val, datetime.time):
+        return val.isoformat()
+    if isinstance(val, datetime.timedelta):
+        return int(round(val.total_seconds() * 1_000_000))
     # Handle numpy scalar types transparently.
     if hasattr(val, "item") and callable(val.item):
         return _normalize_cell(val.item())
@@ -232,13 +354,95 @@ class Diagnostic(BaseModel):
     message: str
 
 
+class ColumnFormatSpec(BaseModel):
+    """Declarative column/cell display format hint mirroring `neo-v2.ts`'s `ColumnFormatSpec`."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    kind: ColumnFormatKind = "general"
+    currencyCode: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("currencyCode", "currency_code"),
+    )
+    currencySymbol: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("currencySymbol", "currency_symbol"),
+    )
+    timezone: str | None = None
+    decimals: int | None = None
+    durationUnit: DurationUnit | None = Field(
+        default=None,
+        validation_alias=AliasChoices("durationUnit", "duration_unit"),
+    )
+    unitLabel: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("unitLabel", "unit_label"),
+    )
+    dateFormat: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("dateFormat", "date_format"),
+    )
+
+    @classmethod
+    def from_column_meta(cls, meta: ColumnMeta) -> "ColumnFormatSpec | None":
+        """Derive a `ColumnFormatSpec` from a dataset's `ColumnMeta`, or `None` for plain unformatted columns."""
+        sem = meta.semantic
+        if sem == "currency":
+            code = meta.currency_code.strip().upper() if meta.currency_code else None
+            sym = _ISO_4217_SYMBOLS.get(code) if code else None
+            return cls(
+                kind="currency",
+                currencyCode=code,
+                currencySymbol=sym,
+                decimals=meta.decimals,
+            )
+        if sem == "percent":
+            return cls(kind="percent", decimals=meta.decimals)
+        if sem == "fixed":
+            return cls(kind="fixed", decimals=meta.decimals)
+        if sem == "scientific":
+            return cls(kind="scientific", decimals=meta.decimals)
+        if sem == "unit":
+            return cls(kind="unit", unitLabel=meta.unit_label, decimals=meta.decimals)
+
+        dt = meta.data_type
+        if dt == "date":
+            return cls(kind="date", dateFormat=meta.date_format)
+        if dt == "datetime":
+            return cls(kind="datetime", timezone=meta.timezone, dateFormat=meta.date_format)
+        if dt == "time":
+            return cls(kind="time", dateFormat=meta.date_format)
+        if dt == "duration":
+            du: DurationUnit | None = (
+                meta.duration_unit  # type: ignore[assignment]
+                if meta.duration_unit in _VALID_DURATION_UNITS
+                else None
+            )
+            return cls(kind="duration", durationUnit=du, decimals=meta.decimals)
+        if dt == "boolean":
+            return cls(kind="boolean")
+
+        if meta.decimals is not None:
+            return cls(kind="fixed", decimals=meta.decimals)
+        return None
+
+
 class TableColumn(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
     key: str
     label: str
     type: ColumnType = "number"
     overtitle: str | None = None
     combineAbove: bool = False
     symbol: str | None = None
+    formatSpec: ColumnFormatSpec | None = Field(
+        default=None,
+        validation_alias=AliasChoices("formatSpec", "format_spec"),
+    )
+
+
+Column = TableColumn
 
 
 class FootnoteTarget(BaseModel):
@@ -631,6 +835,10 @@ def _infer_measure_type(pa_type: Any) -> MeasureType:
         pa.types.is_floating(pa_type)
         or pa.types.is_integer(pa_type)
         or pa.types.is_decimal(pa_type)
+        or pa.types.is_date(pa_type)
+        or pa.types.is_timestamp(pa_type)
+        or pa.types.is_time(pa_type)
+        or pa.types.is_duration(pa_type)
     ):
         return "scale"
     return "nominal"
