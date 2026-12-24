@@ -15,6 +15,7 @@ dependencies = [
     "pyarrow>=18.0",
     "pydantic>=2.9",
     "pynng>=0.8",
+    "tzdata>=2024.1",
     "zstandard>=0.23",
 ]
 
