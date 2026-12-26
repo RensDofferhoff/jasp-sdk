@@ -63,7 +63,7 @@ ColumnFormatKind = Literal[
     "boolean",
 ]
 DurationUnit = Literal["auto", "ms", "s", "min", "h", "d"]
-MeasureType = Literal["scale", "ordinal", "nominal"]
+MeasureType = Literal["scale", "ordinal", "nominal", "unstructured"]
 CollisionPolicy = Literal["disambiguate", "error"]
 OutputCommitMode = Literal["auto", "manual"]
 
@@ -1036,9 +1036,9 @@ def _build_column_descriptor(
     """
     import polars as pl
 
-    if measure_type not in ("scale", "ordinal", "nominal"):
+    if measure_type not in ("scale", "ordinal", "nominal", "unstructured"):
         raise ValueError(
-            f"Invalid column_type {measure_type!r}; expected 'scale', 'ordinal', or 'nominal'"
+            f"Invalid column_type {measure_type!r}; expected 'scale', 'ordinal', 'nominal', or 'unstructured'"
         )
 
     raw_dt = explicit_data_type

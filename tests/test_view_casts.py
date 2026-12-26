@@ -199,3 +199,78 @@ def test_dual_cast_v3_resolves_scale_and_ordinal_without_casts(tmp_path: Path) -
     tbl = out.document.nodes[0]
     assert tbl.title == "Summary for facFive"
     assert tbl.rows[0]["var"] == "facFive"
+
+
+def test_unstructured_measure_and_view_cast_round_trip(tmp_path: Path) -> None:
+    """`unstructured` measure and `_unstructured` view-cast aliases resolve and decode cleanly."""
+    notes_tok = "jasp_enc_hex_4e6f746573_end"
+    cols_dir = tmp_path / "cols"
+    rows_dir = tmp_path / "rows"
+    cols_dir.mkdir(parents=True)
+    rows_dir.mkdir(parents=True)
+
+    pl.DataFrame({"c0": pl.Series(["alpha", "beta", None], dtype=pl.String)}).write_ipc(
+        cols_dir / "notes.arrow", compression="lz4"
+    )
+    pl.DataFrame({"c0": pl.Series(["alpha", "beta", None], dtype=pl.Enum(["alpha", "beta"]))}).write_ipc(
+        cols_dir / "notes_nom.arrow", compression="lz4"
+    )
+    pl.DataFrame({"__base_row": pl.Series([0, 1, 2], dtype=pl.Int32)}).write_ipc(
+        rows_dir / "rows.arrow", compression="lz4"
+    )
+
+    v3 = {
+        "format_version": "jasp-table-v3",
+        "kind": "view",
+        "dataset_id": "ds-u",
+        "dataset_uid": "uid-u",
+        "revision": 0,
+        "rows": 3,
+        "row_rev": 0,
+        "columns": [
+            {
+                "name": f"{notes_tok}_unstructured",
+                "display_name": "Notes",
+                "measure": "unstructured",
+                "data_type": "utf8",
+                "nullable": True,
+                "col_hash": "ch-notes-unstr",
+                "blob": "cols/notes.arrow",
+                "blob_col": "c0",
+                "view": {"source_token": notes_tok, "cast": "unstructured"},
+            },
+            {
+                "name": f"{notes_tok}_nominal",
+                "display_name": "Notes",
+                "measure": "nominal",
+                "data_type": "dictionary",
+                "nullable": True,
+                "col_hash": "ch-notes-nom",
+                "blob": "cols/notes_nom.arrow",
+                "blob_col": "c0",
+                "levels": ["alpha", "beta"],
+                "view": {"source_token": notes_tok, "cast": "nominal"},
+            },
+        ],
+        "view": {
+            "view_id": "v-unstr",
+            "row_mask_hash": "rmh-unstr",
+            "base_row": {
+                "blob": "rows/rows.arrow",
+                "blob_col": "__base_row",
+                "base_rows": 3,
+                "base_row_rev": 0,
+            },
+            "spec": {},
+        },
+    }
+    manifest = tmp_path / "view.json"
+    manifest.write_text(json.dumps(v3), encoding="utf-8")
+
+    ds = jasp.Dataset(manifest, dataset_id="ds-u")
+    assert ds.column_meta(notes_tok).measure == "unstructured"
+    assert ds.resolve_cast(notes_tok, "unstructured") == notes_tok
+    assert ds.resolve_cast(notes_tok, "nominal") == f"{notes_tok}_nominal"
+    assert jasp.slug_node_id(f"{notes_tok}_unstructured") == "Notes"
+    assert ds.decode_text(f"Column {notes_tok}_unstructured") == "Column Notes"
+    assert ds.select([notes_tok]).to_polars().get_column(notes_tok).dtype == pl.String

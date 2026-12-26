@@ -736,7 +736,7 @@ def _extract_option_limit_overrides(options: Any) -> set[str]:
     return set()
 
 
-_VALID_VIEW_CASTS = frozenset({"scale", "nominal", "ordinal"})
+_VALID_VIEW_CASTS = frozenset({"scale", "nominal", "ordinal", "unstructured"})
 
 
 def _extract_view_cast(type_entry: Any, component_idx: int = 0) -> str:

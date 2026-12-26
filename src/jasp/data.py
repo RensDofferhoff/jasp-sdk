@@ -17,18 +17,18 @@ from pydantic import BaseModel, Field, PrivateAttr
 TABLE_FORMAT_VERSION = "jasp-table-v3"
 INLINE_LEVELS_THRESHOLD = 256
 
-_VIEW_CAST_SUFFIXES = ("_scale", "_nominal", "_ordinal")
-_VALID_VIEW_CASTS = frozenset({"scale", "nominal", "ordinal"})
+_VIEW_CAST_SUFFIXES = ("_scale", "_nominal", "_ordinal", "_unstructured")
+_VALID_VIEW_CASTS = frozenset({"scale", "nominal", "ordinal", "unstructured"})
 _TOKEN_PREFIX = "jasp_enc_hex_"
 _TOKEN_SUFFIX = "_end"
 _TOKEN_RE = re.compile(r"^jasp_enc_hex_((?:[0-9a-f]{2})+)_end$")
-_TOKEN_ALIAS_RE = re.compile(r"^jasp_enc_hex_((?:[0-9a-f]{2})+)_end(?:_(?:scale|nominal|ordinal))$")
+_TOKEN_ALIAS_RE = re.compile(r"^jasp_enc_hex_((?:[0-9a-f]{2})+)_end(?:_(?:scale|nominal|ordinal|unstructured))$")
 _EMBEDDED_TOKEN_RE = re.compile(
-    r"jasp_enc_hex_((?:[0-9a-f]{2})+)_end(?:_(?:scale|nominal|ordinal))?"
+    r"jasp_enc_hex_((?:[0-9a-f]{2})+)_end(?:_(?:scale|nominal|ordinal|unstructured))?"
 )
 _SAFE_SLUG_CHARS_RE = re.compile(r"[^A-Za-z0-9_\-]+")
 _VALID_TABLE_KINDS = frozenset({"dataset", "view"})
-_VALID_MEASURES = frozenset({"scale", "ordinal", "nominal"})
+_VALID_MEASURES = frozenset({"scale", "ordinal", "nominal", "unstructured"})
 _VALID_SEMANTICS = frozenset({"currency", "percent", "fixed", "scientific", "unit"})
 
 # Canonical 10 physical Arrow data types in `jasp-table-v3` -> wire names exposed on `ColumnMeta`.
@@ -193,6 +193,8 @@ def _default_measure_for_v3_data_type(v3_data_type: str) -> str:
         return "scale"
     if v3_data_type == "time64":
         return "ordinal"
+    if v3_data_type == "utf8":
+        return "unstructured"
     return "nominal"
 
 
