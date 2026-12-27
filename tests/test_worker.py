@@ -1281,3 +1281,189 @@ def test_resolve_datasets_per_slot_filtered_views_including_self_join(tmp_path: 
     }
     resolved_shared = _resolve_datasets_from_work(work_shared)
     assert resolved_shared["left"] is resolved_shared["right"]
+
+
+def test_worker_lazy_module_resolves_once_and_handles_load_failure(tmp_path: Path) -> None:
+    """Worker resolves `LazyJaspModule` on first work item, caches it, and surfaces import errors cleanly."""
+    from jasp.worker import execute_plot_render_item, execute_work_item
+
+    @jasp.analysis("Echo")
+    def echo_analysis(data: jasp.Dataset, opts: dict[str, Any]) -> jasp.Report:
+        rep = jasp.Report()
+        rep.text("msg", "hello lazy")
+        return rep
+
+    real_mod = jasp.JaspModule(
+        name="LazyDemo",
+        version="1.2.3",
+        analyses={"Echo": echo_analysis},
+    )
+
+    loads = 0
+
+    class FakeEntryPoint:
+        name = "lazy_demo"
+        value = "lazy_demo:MODULE"
+
+        def load(self) -> jasp.JaspModule:
+            nonlocal loads
+            loads += 1
+            return real_mod
+
+    handle = jasp.LazyJaspModule(
+        name="LazyDemo",
+        version="1.2.3",
+        ui_dir=None,
+        entry_point=FakeEntryPoint(),  # type: ignore[arg-type]
+    )
+    modules: dict[str, jasp.JaspModule | jasp.LazyJaspModule] = {"LazyDemo": handle}
+    assert not handle.is_loaded
+
+    work = {
+        "work_id": "w-lazy-1",
+        "output_dir": str(tmp_path / "out1"),
+        "payload": {
+            "module": "LazyDemo",
+            "module_version": "1.2.3",
+            "analysis": "Echo",
+            "options": {},
+        },
+    }
+    status1, res1, ver1 = execute_work_item(work, modules, cancel_event=threading.Event(), use_cache=False)
+    assert status1 == "complete"
+    assert ver1 == "1.2.3"
+    assert loads == 1
+    assert isinstance(modules["LazyDemo"], jasp.JaspModule)
+    assert res1["nodes"][0]["content"] == "hello lazy"
+
+    # Second execution reuses the cached resolved JaspModule without calling ep.load() again.
+    status2, _, _ = execute_work_item(work, modules, cancel_event=threading.Event(), use_cache=False)
+    assert status2 == "complete"
+    assert loads == 1
+
+    # Broken lazy entry point surfaces a clean fatalError on both analysis and plot_render items.
+    class BrokenEntryPoint:
+        name = "broken_mod"
+        value = "broken_mod:MODULE"
+
+        def load(self) -> Any:
+            raise ImportError("missing optional dep")
+
+    broken_modules: dict[str, jasp.JaspModule | jasp.LazyJaspModule] = {
+        "BrokenMod": jasp.LazyJaspModule(
+            name="BrokenMod",
+            version="0.1.0",
+            ui_dir=None,
+            entry_point=BrokenEntryPoint(),  # type: ignore[arg-type]
+        )
+    }
+    bad_status, bad_res, bad_ver = execute_work_item(
+        {
+            "work_id": "w-bad-1",
+            "payload": {"module": "BrokenMod", "module_version": "0.1.0", "analysis": "X", "options": {}},
+        },
+        broken_modules,
+        cancel_event=threading.Event(),
+        use_cache=False,
+    )
+    assert bad_status == "fatalError"
+    assert bad_ver == "0.1.0"
+    assert "missing optional dep" in str(bad_res)
+
+    pr_status, pr_payload, pr_ver = execute_plot_render_item(
+        {
+            "output_dir": str(tmp_path / "pr"),
+            "payload": {
+                "module": "BrokenMod",
+                "module_version": "0.1.0",
+                "node_id": "p1",
+                "recipe": "r1",
+            },
+        },
+        broken_modules,
+    )
+    assert pr_status == "fatalError"
+    assert pr_ver == "0.1.0"
+    assert "missing optional dep" in pr_payload["error"]
+
+
+def test_worker_idle_prewarm_imports_targets_and_ignores_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Idle provisioned worker pre-warms configured shared libraries incrementally and ignores missing ones."""
+    import importlib
+    import time
+    import pynng
+    import jasp.worker as worker_mod
+
+    imported: list[str] = []
+    real_import = importlib.import_module
+
+    def fake_import(name: str, package: str | None = None) -> Any:
+        if name == "_jasp_fake_prewarm_ok":
+            imported.append(name)
+            return object()
+        if name == "_jasp_fake_prewarm_missing":
+            imported.append(name)
+            raise ModuleNotFoundError(name)
+        return real_import(name, package)
+
+    monkeypatch.setattr(worker_mod, "_IDLE_PREWARM_MODULES", ("_jasp_fake_prewarm_ok", "_jasp_fake_prewarm_missing"))
+    monkeypatch.setattr(worker_mod.importlib, "import_module", fake_import)
+
+    ctrl_url = f"ipc://{tmp_path / 'pw-ctrl.sock'}"
+    chan_url = f"ipc://{tmp_path / 'pw-chan.sock'}"
+    done_evt = threading.Event()
+    server_errors: list[Exception] = []
+
+    def mock_orch() -> None:
+        try:
+            with pynng.Rep0(listen=ctrl_url, recv_timeout=5000, send_timeout=5000) as rep, pynng.Pair1(
+                listen=chan_url, recv_timeout=5000, send_timeout=5000
+            ) as pair:
+                _reg, _ = unpack_frame(rep.recv())
+                rep.send(
+                    pack_frame(
+                        {
+                            "v": 1,
+                            "type": "register_ack",
+                            "ok": True,
+                            "runner_id": "r-pw-1",
+                            "channel_url": chan_url,
+                        }
+                    )
+                )
+                act, _ = unpack_frame(pair.recv())
+                assert act["type"] == "activity"
+                # Wait until idle worker has popped both pre-warm entries (each takes ~20 ms idle tick).
+                deadline = time.monotonic() + 3.0
+                while len(imported) < 2 and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                done_evt.set()
+        except Exception as exc:
+            server_errors.append(exc)
+
+    @jasp.analysis("Noop")
+    def noop(data: jasp.Dataset, opts: dict[str, Any]) -> jasp.Report:
+        return jasp.Report()
+
+    mod = jasp.JaspModule(name="PrewarmDemo", version="0.1.0", analyses={"Noop": noop})
+    srv = threading.Thread(target=mock_orch, daemon=True)
+    srv.start()
+    wrk = threading.Thread(
+        target=lambda: run_worker(
+            ctrl_url,
+            dev=False,
+            modules={"PrewarmDemo": mod},
+            idle_timeout_s=5.0,
+            prewarm=True,
+        ),
+        daemon=True,
+    )
+    wrk.start()
+    srv.join(timeout=5.0)
+    wrk.join(timeout=5.0)
+
+    assert not server_errors, f"Server errors: {server_errors}"
+    assert done_evt.is_set()
+    assert imported == ["_jasp_fake_prewarm_ok", "_jasp_fake_prewarm_missing"]

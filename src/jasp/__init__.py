@@ -2,7 +2,6 @@
 
 from typing import Any
 
-from . import testing
 from .cache import LocalDiskCas, StepCache, decode_value, encode_value
 from .data import (
     INLINE_LEVELS_THRESHOLD,
@@ -32,7 +31,7 @@ from .custom_plots import (
     rgba_array_to_png,
 )
 from .formula import eval_formula, parse_formula_num, raw_formula_str
-from .module import JaspModule, discover_modules
+from .module import JaspModule, LazyJaspModule, discover_module_handles, discover_modules
 from .options import (
     ColumnConstraints,
     OptionError,
@@ -101,7 +100,11 @@ from .runtime import (
 
 
 def __getattr__(name: str) -> Any:
-    """Lazy re-exports so `python -m jasp.dev` / `python -m jasp.worker` emit zero runpy warnings."""
+    """Lazy re-exports so production workers avoid importing test/dev helpers at startup."""
+    if name == "testing":
+        import importlib
+
+        return importlib.import_module(".testing", __name__)
     if name == "attach_dev_session":
         from .dev import attach_dev_session
 
@@ -143,6 +146,7 @@ __all__ = [
     "FootnoteTarget",
     "INLINE_LEVELS_THRESHOLD",
     "JaspModule",
+    "LazyJaspModule",
     "LegendEditPatch",
     "LimitExceededInfo",
     "LocalDiskCas",
@@ -185,6 +189,7 @@ __all__ = [
     "decode",
     "decode_jasp_token",
     "decode_value",
+    "discover_module_handles",
     "discover_modules",
     "discover_worker_url",
     "encode_value",

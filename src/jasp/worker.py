@@ -9,6 +9,7 @@ Speaks the exact NNG wire protocol of `jasp-orchestrator`:
 from __future__ import annotations
 
 import argparse
+import importlib
 import importlib.metadata
 import json
 import math
@@ -31,7 +32,7 @@ from pydantic import BaseModel, ValidationError
 from jasp.cache import LocalDiskCas
 from jasp.custom_plots import render_saved_plot_recipe
 from jasp.data import Dataset
-from jasp.module import JaspModule, discover_modules
+from jasp.module import JaspModule, LazyJaspModule, discover_module_handles
 from jasp.options import OptionError, OptionValidationError
 from jasp.results import CalloutNode, NodeError, ResultDocument
 from jasp.runtime import (
@@ -44,6 +45,7 @@ from jasp.runtime import (
 
 FRAME_HEADER = struct.Struct(">I")
 _TCP_URL_RE = re.compile(r"^tcp://(\[[^\]]+\]|[^:/]+):([0-9]+)$")
+_IDLE_PREWARM_MODULES: tuple[str, ...] = ("jasp_graphs", "scipy.stats")
 
 
 def _sdk_version() -> str:
@@ -385,9 +387,30 @@ def _build_result_payload(
     return result_payload
 
 
+def _resolve_module(
+    modules: dict[str, JaspModule | LazyJaspModule],
+    mod_name: str,
+) -> JaspModule | None:
+    """Resolve a module entry, lazily importing `LazyJaspModule` on first use."""
+    entry = modules.get(mod_name)
+    if entry is None:
+        return None
+    if isinstance(entry, LazyJaspModule):
+        t0 = time.perf_counter()
+        resolved = entry.resolve()
+        modules[mod_name] = resolved
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        print(
+            f"[py-worker] lazy-loaded {resolved.name}@{resolved.version} ({dt_ms:.1f} ms)",
+            flush=True,
+        )
+        return resolved
+    return entry
+
+
 def _execute_work_item_full(
     work: dict[str, Any],
-    modules: dict[str, JaspModule],
+    modules: dict[str, JaspModule | LazyJaspModule],
     *,
     cancel_event: threading.Event,
     on_progress: Any = None,
@@ -413,7 +436,21 @@ def _execute_work_item_full(
     output_dir = work.get("output_dir")
     work_id = str(work.get("work_id") or "")
 
-    mod = modules.get(mod_name)
+    try:
+        mod = _resolve_module(modules, mod_name)
+    except Exception as exc:
+        traceback.print_exc(file=sys.stderr)
+        return (
+            "fatalError",
+            _error_document(
+                analysis_name or "Error",
+                f"Failed to load Python module '{mod_name}': {type(exc).__name__}: {exc}",
+            ),
+            req_ver,
+            None,
+            None,
+            None,
+        )
     if mod is None:
         return (
             "fatalError",
@@ -564,7 +601,7 @@ def _execute_work_item_full(
 
 def _execute_work_item_with_stats(
     work: dict[str, Any],
-    modules: dict[str, JaspModule],
+    modules: dict[str, JaspModule | LazyJaspModule],
     *,
     cancel_event: threading.Event,
     on_progress: Any = None,
@@ -589,7 +626,7 @@ def _execute_work_item_with_stats(
 
 def execute_plot_render_item(
     work: dict[str, Any],
-    modules: dict[str, JaspModule],
+    modules: dict[str, JaspModule | LazyJaspModule],
 ) -> tuple[str, dict[str, Any], str]:
     """Execute one orchestrator `kind: 'plot_render'` work envelope and return `(status, payload_dict, mod_ver)`."""
     payload = work.get("payload") or {}
@@ -613,7 +650,15 @@ def execute_plot_render_item(
     params = payload.get("params") if isinstance(payload.get("params"), dict) else None
     output_dir_str = str(work.get("output_dir") or "")
 
-    mod = modules.get(mod_name)
+    try:
+        mod = _resolve_module(modules, mod_name)
+    except Exception as exc:
+        traceback.print_exc(file=sys.stderr)
+        return (
+            "fatalError",
+            {"node_id": node_id, "error": f"Failed to load Python module '{mod_name}': {type(exc).__name__}: {exc}"},
+            req_ver,
+        )
     if mod is None:
         return (
             "fatalError",
@@ -665,7 +710,7 @@ def execute_plot_render_item(
 
 def execute_work_item_payload(
     work: dict[str, Any],
-    modules: dict[str, JaspModule],
+    modules: dict[str, JaspModule | LazyJaspModule],
     *,
     cancel_event: threading.Event,
     on_progress: Any = None,
@@ -700,7 +745,7 @@ def execute_work_item_payload(
 
 def execute_work_item(
     work: dict[str, Any],
-    modules: dict[str, JaspModule],
+    modules: dict[str, JaspModule | LazyJaspModule],
     *,
     cancel_event: threading.Event,
     on_progress: Any = None,
@@ -759,13 +804,14 @@ def run_worker(
     *,
     dev: bool | None = None,
     module_filter: str | None = None,
-    modules: dict[str, JaspModule] | None = None,
+    modules: dict[str, JaspModule | LazyJaspModule] | None = None,
     idle_timeout_s: float | None = 3600.0,
     priority: int | None = None,
     no_ui: bool = False,
     use_cache: bool = True,
     fresh_cas: bool | None = None,
     post_mortem: bool = False,
+    prewarm: bool | None = None,
     on_registered: Callable[[str, str], None] | None = None,
 ) -> None:
     """Connect to `jasp-orchestrator`, register Python modules, and serve work until shutdown.
@@ -776,10 +822,11 @@ def run_worker(
     """
     import pynng  # Imported lazily so unit tests without pynng can still import helpers.
 
+    all_modules: dict[str, JaspModule | LazyJaspModule]
     if modules is not None:
         all_modules = dict(modules)
     else:
-        all_modules = discover_modules()
+        all_modules = discover_module_handles()
     if module_filter:
         all_modules = {k: v for k, v in all_modules.items() if k == module_filter}
 
@@ -1004,6 +1051,12 @@ def run_worker(
         cas_root = Path(dev_cas_tmp.name)
 
     has_idle_limit = idle_timeout_s is not None and math.isfinite(idle_timeout_s)
+    eff_prewarm = (
+        prewarm
+        if prewarm is not None
+        else ((not is_dev) and ((not has_idle_limit) or float(idle_timeout_s) >= 5.0))  # type: ignore[arg-type]
+    )
+    prewarm_queue: list[str] = list(_IDLE_PREWARM_MODULES) if eff_prewarm else []
 
     try:
         with pynng.Pair1(dial=channel_url, send_timeout=5000, recv_timeout=250) as sock:
@@ -1034,6 +1087,10 @@ def run_worker(
                         break
 
                     # Wait for next work envelope while checking pipe/signal/idle state.
+                    # While idle with no queued work, incrementally pre-warm the shared plotting
+                    # and stats core (`jasp_graphs` -> numpy+altair, `scipy.stats`) so the user's
+                    # first analysis does not pay shared library import latency.
+                    sock.recv_timeout = 20 if prewarm_queue else 250
                     work: dict[str, Any] | None = None
                     while not stop_requested.is_set() and not pipe_closed.is_set():
                         if has_idle_limit and (time.monotonic() - last_work_time) > float(idle_timeout_s):  # type: ignore[arg-type]
@@ -1043,6 +1100,21 @@ def run_worker(
                         try:
                             raw = sock.recv()
                         except pynng.Timeout:
+                            if prewarm_queue:
+                                target = prewarm_queue.pop(0)
+                                if target not in sys.modules:
+                                    t_pw = time.perf_counter()
+                                    try:
+                                        importlib.import_module(target)
+                                        dt_pw = (time.perf_counter() - t_pw) * 1000.0
+                                        print(
+                                            f"{log_prefix} pre-warmed {target} ({dt_pw:.1f} ms)",
+                                            flush=True,
+                                        )
+                                    except Exception:
+                                        pass
+                                if not prewarm_queue:
+                                    sock.recv_timeout = 250
                             continue
                         except pynng.Closed:
                             pipe_closed.set()

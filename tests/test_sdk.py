@@ -622,3 +622,71 @@ def test_chart_to_vegalite_spec_validate_flag(monkeypatch: pytest.MonkeyPatch) -
             return {"mark": "line"}
 
     assert _chart_to_vegalite_spec(NoKwargsChart()) == {"mark": "line"}
+
+
+def test_lazy_testing_import_and_zero_import_module_discovery() -> None:
+    """`import jasp` keeps core SDK deps eager, skips `jasp.testing`, and `discover_module_handles()`
+    discovers all installed modules with zero eager module imports."""
+    import json
+    import subprocess
+    import sys
+
+    code = (
+        "import json, sys, jasp\n"
+        "before_testing = 'jasp.testing' in sys.modules\n"
+        "has_polars = 'polars' in sys.modules\n"
+        "handles = jasp.discover_module_handles()\n"
+        "loaded_count = sum(1 for m in handles.values() if not isinstance(m, jasp.LazyJaspModule) or m.is_loaded)\n"
+        "leaked = [p for p in ('jasp_ttests', 'jasp_descriptives', 'jasp_anova', 'jasp_machine_learning', 'sklearn') if p in sys.modules]\n"
+        "tmod = jasp.testing\n"
+        "after_testing = ('jasp.testing' in sys.modules) and callable(tmod.run)\n"
+        "print(json.dumps({\n"
+        "  'before_testing': before_testing,\n"
+        "  'has_polars': has_polars,\n"
+        "  'count': len(handles),\n"
+        "  'loaded_count': loaded_count,\n"
+        "  'leaked': leaked,\n"
+        "  'after_testing': after_testing,\n"
+        "}))\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    info = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert info["before_testing"] is False
+    assert info["has_polars"] is True
+    assert info["count"] >= 2
+    assert info["loaded_count"] == 0
+    assert info["leaked"] == []
+    assert info["after_testing"] is True
+
+    # Parity check: every handle from discover_module_handles() matches eager discover_modules().
+    handles = jasp.discover_module_handles()
+    eager = jasp.discover_modules()
+    assert set(handles.keys()) == set(eager.keys())
+    for name, mod in eager.items():
+        h = handles[name]
+        assert h.name == mod.name
+        assert h.version == mod.version
+        assert (h.ui_dir.resolve() if h.ui_dir else None) == (mod.ui_dir.resolve() if mod.ui_dir else None)
+
+
+def test_locate_package_ui_dir_rejects_ambiguous_multi_module_package(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Packages containing multiple Description.qml folders fall back cleanly to eager `ep.load()`."""
+    import importlib.machinery
+    import importlib.util
+    from jasp.module import _locate_package_ui_dir
+
+    pkg = tmp_path / "multi_pkg"
+    (pkg / "ModA").mkdir(parents=True)
+    (pkg / "ModA" / "Description.qml").write_text("Description {}", encoding="utf-8")
+    (pkg / "ModB").mkdir(parents=True)
+    (pkg / "ModB" / "Description.qml").write_text("Description {}", encoding="utf-8")
+
+    spec = importlib.machinery.ModuleSpec("multi_pkg", loader=None, is_package=True)
+    spec.submodule_search_locations = [str(pkg)]
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: spec if name == "multi_pkg" else None)
+
+    assert _locate_package_ui_dir("multi_pkg") is None
+    (pkg / "ModB" / "Description.qml").unlink()
+    assert _locate_package_ui_dir("multi_pkg") == pkg / "ModA"
