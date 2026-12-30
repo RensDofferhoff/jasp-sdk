@@ -236,3 +236,33 @@ def test_make_footnotes_and_report_table_strings_and_slugs() -> None:
     assert "jasp_enc_hex_" not in sid
     assert sid.startswith("plot_0_Score")
     assert jasp.format_term_display([tok, "Group"]) == "Score (€) * Group"
+
+
+def test_level_and_series_coercion_helpers() -> None:
+    import numpy as np
+
+    assert jasp.format_level_value(None) == ""
+    assert jasp.format_level_value(True) == "TRUE"
+    assert jasp.format_level_value(False) == "FALSE"
+    assert jasp.format_level_value(3) == "3"
+    assert jasp.format_level_value(3.0) == "3"
+    assert jasp.format_level_value(3.25) == "3.25"
+    assert jasp.format_level_value(np.int64(7)) == "7"
+    assert jasp.format_level_value(np.float64(2.0)) == "2"
+    assert jasp.format_level_value("A") == "A"
+
+    s_str = pl.Series("x", [" 1.5 ", "2", "bad", None])
+    out_num = jasp.series_to_numeric(s_str)
+    assert out_num.dtype == pl.Float64
+    assert out_num.to_list() == [1.5, 2.0, None, None]
+
+    s_enum = pl.Series("e", ["10", "20", None], dtype=pl.Enum(["20", "10"]))
+    assert jasp.series_to_numeric(s_enum).to_list() == [10.0, 20.0, None]
+
+    s_bool = pl.Series("b", [True, False, None])
+    assert jasp.series_to_numeric(s_bool).to_list() == [1.0, 0.0, None]
+
+    s_flt = pl.Series("g", [1.0, 2.5, float("nan"), None])
+    assert jasp.series_to_factor_labels(s_flt) == ["1", "2.5", None, None]
+    assert jasp.series_to_factor_labels(s_bool) == ["TRUE", "FALSE", None]
+    assert jasp.series_to_factor_labels(pl.Series("i", [0, 1, None])) == ["0", "1", None]

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Literal, Mapping, Sequence
+from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 
 import blake3
 import polars as pl
@@ -590,6 +591,54 @@ def format_term_display(
         parts = [p.strip() for p in re.split(r"\s*[:*×]\s*", term) if p.strip()]
         return sep.join(fn(p) for p in parts) if parts else fn(term)
     return sep.join(fn(str(p)) for p in term if str(p))
+
+
+def format_level_value(val: Any) -> str:
+    """Format a factor level cleanly (`0`/`1` ints without `.0`, booleans as `TRUE`/`FALSE`, strings intact)."""
+    if val is None:
+        return ""
+    if isinstance(val, bool):
+        return "TRUE" if val else "FALSE"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        if math.isfinite(val) and val.is_integer():
+            return str(int(val))
+        return str(val)
+    # Handle numpy scalar types without eagerly importing numpy
+    type_name = type(val).__module__
+    if type_name == "numpy":
+        py_val = val.item()
+        return format_level_value(py_val)
+    return str(val)
+
+
+def series_to_numeric(series: pl.Series) -> pl.Series:
+    """Cast a Polars `Series` (numeric, Decimal, Boolean, String/Enum/Categorical) to `Float64` (`strict=False`)."""
+    dtype = series.dtype
+    if dtype == pl.Float64:
+        return series
+    if dtype.is_numeric() or isinstance(dtype, pl.Decimal) or dtype == pl.Boolean:
+        return series.cast(pl.Float64, strict=False)
+    if isinstance(dtype, (pl.Enum, pl.Categorical)):
+        return series.cast(pl.String).str.strip_chars().cast(pl.Float64, strict=False)
+    if dtype == pl.String:
+        return series.str.strip_chars().cast(pl.Float64, strict=False)
+    return series.cast(pl.Float64, strict=False)
+
+
+def series_to_factor_labels(series: pl.Series) -> list[str | None]:
+    """Convert a Polars `Series` to clean string factor labels (`None` for nulls/NaNs, ints without `.0`)."""
+    dtype = series.dtype
+    if dtype.is_float():
+        out: list[str | None] = []
+        for v in series.to_list():
+            if v is None or (isinstance(v, float) and math.isnan(v)):
+                out.append(None)
+            else:
+                out.append(format_level_value(v))
+        return out
+    return [None if v is None else format_level_value(v) for v in series.to_list()]
 
 
 def factor_levels(series: pl.Series, *, observed_only: bool = True) -> list[str]:
