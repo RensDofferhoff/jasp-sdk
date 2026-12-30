@@ -580,11 +580,20 @@ def assert_valid_module(mod: JaspModule, *, check_qml_options: bool = False) -> 
             spec = getattr(fn, "__jasp_analysis__", None)
             opt_model = getattr(spec, "options_model", None) if spec is not None else None
             if opt_model is not None and issubclass(opt_model, BaseModel):
+                from pydantic import AliasChoices
+
                 accepted: set[str] = set()
                 for fname, finfo in opt_model.model_fields.items():
                     accepted.add(fname)
-                    if finfo.alias:
+                    if isinstance(finfo.alias, str) and finfo.alias:
                         accepted.add(finfo.alias)
+                    va = finfo.validation_alias
+                    if isinstance(va, str) and va:
+                        accepted.add(va)
+                    elif isinstance(va, AliasChoices):
+                        for ch in va.choices:
+                            if isinstance(ch, str) and ch:
+                                accepted.add(ch)
                 qml_text = qml_file.read_text(encoding="utf-8")
                 avail_names = set(
                     re.findall(r'AvailableVariablesList\s*\{[^{}]*?\bname\s*:\s*"([^"]+)"', qml_text, re.S)

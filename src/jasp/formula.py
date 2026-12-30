@@ -610,8 +610,21 @@ def eval_formula(expression: str) -> list[float]:
 
 
 def _unwrap_qml_val(val: Any) -> Any:
-    if isinstance(val, dict) and "value" in val and set(val.keys()).issubset({"value", "types", "optionKey"}):
-        return val["value"]
+    if isinstance(val, dict):
+        if len(val) == 1 and "$jaspFloat" in val:
+            tag = str(val["$jaspFloat"]).strip().lower()
+            if tag in ("inf", "+inf", "infinity", "+infinity"):
+                return math.inf
+            if tag in ("-inf", "-infinity"):
+                return -math.inf
+            if tag in ("nan", "na"):
+                return math.nan
+            try:
+                return float(val["$jaspFloat"])
+            except (TypeError, ValueError):
+                return math.nan
+        if "value" in val and set(val.keys()).issubset({"value", "types", "optionKey", "isList", "raw"}):
+            return _unwrap_qml_val(val["value"])
     return val
 
 

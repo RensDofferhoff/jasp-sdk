@@ -569,6 +569,29 @@ def slug_node_id(raw_id: str) -> str:
     return _EMBEDDED_TOKEN_RE.sub(_replace, raw_id)
 
 
+def safe_slug_id(prefix: str, text: str = "", idx: int | None = None) -> str:
+    """Create a deterministic D11-token-free ASCII node ID (e.g. `safe_slug_id('plot', col, 0)`)."""
+    slug = slug_node_id(str(text))
+    cleaned = _SAFE_SLUG_CHARS_RE.sub("_", slug).strip("_")
+    if idx is not None:
+        return f"{prefix}_{idx}_{cleaned}" if cleaned else f"{prefix}_{idx}"
+    return f"{prefix}_{cleaned}" if cleaned else prefix
+
+
+def format_term_display(
+    term: str | Sequence[str],
+    display_fn: Callable[[str], str] | None = None,
+    *,
+    sep: str = " * ",
+) -> str:
+    """Format a model term (column token or interaction tuple) into a readable display label."""
+    fn = display_fn if display_fn is not None else (lambda s: decode_jasp_token(s) or s)
+    if isinstance(term, str):
+        parts = [p.strip() for p in re.split(r"\s*[:*×]\s*", term) if p.strip()]
+        return sep.join(fn(p) for p in parts) if parts else fn(term)
+    return sep.join(fn(str(p)) for p in term if str(p))
+
+
 def factor_levels(series: pl.Series, *, observed_only: bool = True) -> list[str]:
     """Return canonical JASP factor level order for a Polars `Series`.
 

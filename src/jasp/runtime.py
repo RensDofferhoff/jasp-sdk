@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Literal, Mapping, Sequence, TypeVar, get_origin, get_type_hints
 
 import polars as pl
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ModelWrapValidatorHandler, PrivateAttr, model_validator
 from pydantic.alias_generators import to_camel
 
 from .cache import StepCache, decode_value, encode_value, hash_step_key
@@ -27,6 +27,7 @@ from .options import (
     Vars,
     validate_column_constraints,
 )
+from .qml import normalize_qml_options_input
 from .results import LimitExceededInfo, Report, ResultDocument
 
 CachePolicy = Literal["auto", "always", "never"]
@@ -42,13 +43,69 @@ _PRIMITIVE_TYPES = (type(None), bool, int, float, str, bytes)
 
 
 class OptionsModel(BaseModel):
-    """Base Pydantic model for JASP analysis options (accepts both snake_case and QML camelCase)."""
+    """Base Pydantic model for JASP analysis options.
+
+    Automatically provides:
+      - Bidirectional ``snake_case`` <-> QML ``camelCase`` field aliasing,
+      - Recursive ``{"$jaspFloat": ...}`` decoding and QML ``{"value": ..., "types": ...}`` unwrapping,
+      - Lossless capture of declared QML measurement types via ``.qml_type(field)`` /
+        ``.qml_types_for(field)`` (and auto-population of any declared ``<field>_types`` field),
+      - Per-field default fallback for cleared ``Qml*`` widget fields,
+      - Unknown QML key ignoring (``extra="ignore"``).
+    """
 
     model_config = ConfigDict(
         alias_generator=to_camel,
         populate_by_name=True,
         extra="ignore",
     )
+
+    _qml_types: dict[str, list[Any]] = PrivateAttr(default_factory=dict)
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _normalize_qml_wire_input(
+        cls,
+        data: Any,
+        handler: ModelWrapValidatorHandler[Any],
+    ) -> Any:
+        if not isinstance(data, AbcMapping):
+            return handler(data)
+        cleaned, qml_types = normalize_qml_options_input(cls, data)
+        instance = handler(cleaned)
+        if qml_types:
+            instance._qml_types = qml_types
+        return instance
+
+    def qml_types_for(self, field_name: str) -> list[str]:
+        """Return declared QML measurement levels (e.g. `['scale', 'ordinal']`) captured for `field_name`."""
+        raw = self._qml_types.get(field_name)
+        if raw is None:
+            raw = self._qml_types.get(to_camel(field_name))
+        if not raw:
+            return []
+        return [str(x) for x in raw]
+
+    def qml_type(self, field_name: str, default: str | None = None) -> str | None:
+        """Return the first declared QML measurement level captured for `field_name`, or `default`."""
+        types = self.qml_types_for(field_name)
+        return types[0] if types else default
+
+    def qml_type_map(self, field_name: str) -> dict[str, str]:
+        """Return `{col_name: qml_type}` pairing a variable/variables field's values with its QML `types`."""
+        types = self.qml_types_for(field_name)
+        if not types:
+            return {}
+        val = getattr(self, field_name, None)
+        if isinstance(val, str):
+            return {val: types[0]} if val and types[0] else {}
+        if isinstance(val, Sequence) and not isinstance(val, (bytes, bytearray)):
+            return {
+                str(v): str(t)
+                for v, t in zip(val, types)
+                if isinstance(v, str) and v and t
+            }
+        return {}
 
 
 class CancelledError(Exception):

@@ -559,6 +559,32 @@ class Footnote(BaseModel):
     target: Literal["table"] | FootnoteTarget = "table"
 
 
+def make_footnotes(
+    items: Sequence[Footnote | Mapping[str, Any] | str | None] | None,
+    *,
+    prefix: str = "fn",
+) -> list[Footnote]:
+    """Normalize plain strings, dicts, or `Footnote` instances into D11-safe `list[Footnote]`."""
+    if not items:
+        return []
+    out: list[Footnote] = []
+    idx = 0
+    for item in items:
+        if item is None:
+            continue
+        if isinstance(item, Footnote):
+            out.append(item)
+            continue
+        if isinstance(item, Mapping):
+            out.append(Footnote.model_validate(item))
+            continue
+        text = str(item).strip()
+        if text:
+            idx += 1
+            out.append(Footnote(id=slug_node_id(f"{prefix}_{idx}"), text=text))
+    return out
+
+
 class BaseNode(BaseModel):
     id: str
     title: str | None = None
@@ -1206,7 +1232,7 @@ class Report:
         columns: list[TableColumn | dict[str, Any]],
         rows: list[dict[str, Any]] | None = None,
         rows_ref: str | None = None,
-        footnotes: list[Footnote | dict[str, Any]] | None = None,
+        footnotes: Sequence[Footnote | Mapping[str, Any] | str | None] | None = None,
         export: Mapping[str, Any] | None = None,
     ) -> TableNode:
         cols = [c if isinstance(c, TableColumn) else TableColumn.model_validate(c) for c in columns]
@@ -1215,10 +1241,7 @@ class Report:
             if rows is not None
             else None
         )
-        fns = [
-            f if isinstance(f, Footnote) else Footnote.model_validate(f)
-            for f in (footnotes or [])
-        ]
+        fns = make_footnotes(footnotes, prefix=f"{id}_fn")
         node = TableNode(
             id=id,
             title=title,
