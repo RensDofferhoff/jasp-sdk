@@ -17,7 +17,14 @@ import polars as pl
 from pydantic import BaseModel, ConfigDict, ModelWrapValidatorHandler, PrivateAttr, model_validator
 from pydantic.alias_generators import to_camel
 
-from .cache import StepCache, decode_value, encode_value, hash_step_key
+from .cache import (
+    StepCache,
+    decode_value,
+    encode_value,
+    hash_step_key,
+    make_skip_tombstone,
+    skip_tombstone_reason,
+)
 from .data import Dataset, DatasetView, _RESULT_STRUCTURAL_KEYS, _TOKEN_PREFIX, _compile_token_regex
 from .options import (
     ColumnConstraints,
@@ -34,10 +41,10 @@ CachePolicy = Literal["auto", "always", "never"]
 InputMode = Literal["none", "single", "multi"]
 F = TypeVar("F", bound=Callable[..., Any])
 
-# Default size cap for `cache="auto"` blobs (64 MiB). Protects against accidentally caching raw
+# Default size cap for `cache="auto"` blobs (128 MiB). Protects against accidentally caching raw
 # dataset slices while comfortably caching typical computed intermediates and MCMC draws.
 # `cache="always"` bypasses this cap unless `max_cache_bytes` is explicitly provided.
-DEFAULT_MAX_CACHE_BYTES: int = 64 * 1024 * 1024
+DEFAULT_MAX_CACHE_BYTES: int = 128 * 1024 * 1024
 _UNSET: Any = object()
 _PRIMITIVE_TYPES = (type(None), bool, int, float, str, bytes)
 
@@ -162,6 +169,7 @@ class StepStats:
     misses_persisted: int = 0
     misses_skipped_fast: int = 0
     misses_skipped_large: int = 0
+    misses_skipped_slow_encode: int = 0
     misses_never: int = 0
     codecs_used: dict[str, str] = field(default_factory=dict)
 
@@ -500,15 +508,16 @@ def step(
     Parameters
     ----------
     cache:
-        - `"auto"` (default): persist to CAS if execution takes >= `cas_threshold_ms` (15 ms)
-          and the serialized blob does not exceed `max_cache_bytes` (64 MiB default).
+        - `"auto"` (default): persist to CAS if execution takes >= `cas_threshold_ms` (15 ms),
+          the serialized blob does not exceed `max_cache_bytes` (128 MiB default), and encoding
+          takes < execution time (otherwise writes a disk-only skip tombstone).
         - `"always"`: always persist to CAS regardless of runtime or default size cap
           (e.g. seeded stochastic steps / expensive MCMC draws).
         - `"never"`: never serialize/cache; always run inline (e.g. non-serializable handles).
     version:
         Explicit integer bump to invalidate cached outputs when math changes with identical signature.
     max_cache_bytes:
-        Optional cap on serialized blob size in bytes. Defaults to `64 MiB` for `cache="auto"`
+        Optional cap on serialized blob size in bytes. Defaults to `128 MiB` for `cache="auto"`
         and unlimited (`None`) for `cache="always"`. Pass an explicit integer to customize or
         `None` to disable the cap on a `cache="auto"` step.
     max_rows / max_cols / max_cells:
@@ -615,12 +624,24 @@ def step(
 
             blob = ctx.cache.get(key)
             if blob is not None:
-                value = decode_value(blob)
-                ctx.stats.hits += 1
-                ctx.record_used_key(key)
-                _register_value_keys(ctx.value_keys, value, key)
-                check_cancelled()
-                return value
+                skip_reason = skip_tombstone_reason(blob)
+                if skip_reason is None:
+                    value = decode_value(blob)
+                    ctx.stats.hits += 1
+                    ctx.record_used_key(key)
+                    _register_value_keys(ctx.value_keys, value, key)
+                    check_cancelled()
+                    return value
+                if cache == "auto":
+                    if skip_reason == "L":
+                        ctx.stats.misses_skipped_large += 1
+                    else:
+                        ctx.stats.misses_skipped_slow_encode += 1
+                    value = _invoke_with_step_scope(ctx, args, kwargs)
+                    check_cancelled()
+                    _register_value_keys(ctx.value_keys, value, key)
+                    return value
+                # cache == "always": ignore tombstone and recompute to overwrite it on disk.
 
             t0 = time.perf_counter()
             value = _invoke_with_step_scope(ctx, args, kwargs)
@@ -631,7 +652,9 @@ def step(
                 cache == "auto" and elapsed_ms >= ctx.cas_threshold_ms
             )
             if should_persist:
+                t_enc = time.perf_counter()
                 encoded, codec_name = encode_value(value)
+                encode_ms = (time.perf_counter() - t_enc) * 1000.0
                 if effective_max_bytes is not None and len(encoded) > effective_max_bytes:
                     ctx.stats.misses_skipped_large += 1
                     size_mb = len(encoded) / (1024 * 1024)
@@ -645,6 +668,14 @@ def step(
                         file=sys.stderr,
                         flush=True,
                     )
+                    ctx.cache.put(key, make_skip_tombstone("L"))
+                elif (
+                    cache == "auto"
+                    and ctx.cas_threshold_ms > 0
+                    and encode_ms >= elapsed_ms
+                ):
+                    ctx.stats.misses_skipped_slow_encode += 1
+                    ctx.cache.put(key, make_skip_tombstone("E"))
                 else:
                     ctx.cache.put(key, encoded)
                     ctx.stats.misses_persisted += 1

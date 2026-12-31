@@ -8,6 +8,8 @@ import os
 import pickle
 import sys
 import tempfile
+import threading
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
@@ -22,17 +24,106 @@ from .data import Dataset, DatasetView
 
 # Wire format magic + codec tags for CAS blobs.
 _MAGIC = b"JCAS1"
+_TAG_SKIP_TOMBSTONE = 0
 _TAG_POLARS_ARROW = 1
 _TAG_LEGACY_PYARROW_ARROW = 2  # retired when pyarrow was removed
 _TAG_NUMPY_NPY = 3
 _TAG_PYDANTIC_MSGPACK = 4
 _TAG_MSGPACK = 5
 _TAG_PICKLE5_ZSTD = 6
+_TAG_POLARS_SERIES = 7
+
+_SKIP_TOMBSTONE_PREFIX = _MAGIC + bytes([_TAG_SKIP_TOMBSTONE])
+_EXT_DECIMAL = 1
 
 _ZSTD_COMPRESSOR = zstd.ZstdCompressor(level=3)
+_ZSTD_BULK_COMPRESSOR = zstd.ZstdCompressor(level=1)
+_ZSTD_FAST_COMPRESSOR = zstd.ZstdCompressor(level=-3)
 _ZSTD_DECOMPRESSOR = zstd.ZstdDecompressor()
 
+
+def make_skip_tombstone(reason: str) -> bytes:
+    """Create a tiny disk-only CAS skip marker (`reason`: `'E'` slow encode, `'L'` too large)."""
+    return _SKIP_TOMBSTONE_PREFIX + reason.encode("ascii")
+
+
+def skip_tombstone_reason(blob: bytes) -> str | None:
+    """Return skip reason (`'E'` / `'L'`) if `blob` is a CAS skip tombstone, else `None`."""
+    if blob.startswith(_SKIP_TOMBSTONE_PREFIX):
+        return blob[len(_SKIP_TOMBSTONE_PREFIX) :].decode("ascii", errors="replace") or "E"
+    return None
+
 _PRIMITIVE_TYPES = (type(None), bool, int, float, str, bytes)
+_MSGPACK_EXACT_SCALARS = frozenset({type(None), bool, int, float, str, bytes, Decimal})
+_MSGPACK_EXACT_SCALARS_AND_CONTAINERS = _MSGPACK_EXACT_SCALARS | frozenset({list, dict})
+_STR_ONLY = frozenset({str})
+
+
+def _is_msgpack_pure(obj: Any, _depth: int = 0) -> bool:
+    """C-speed exact-type purity check for lossless/collision-free msgpack fast paths."""
+    t = type(obj)
+    if t in _MSGPACK_EXACT_SCALARS:
+        return True
+    if _depth >= 4:
+        return False
+    if t is list:
+        elem_types = set(map(type, obj))
+        if elem_types <= _MSGPACK_EXACT_SCALARS:
+            return True
+        if not (elem_types <= _MSGPACK_EXACT_SCALARS_AND_CONTAINERS):
+            return False
+        next_depth = _depth + 1
+        return all(
+            _is_msgpack_pure(x, next_depth)
+            for x in obj
+            if type(x) is list or type(x) is dict
+        )
+    if t is dict:
+        if not (set(map(type, obj.keys())) <= _STR_ONLY):
+            return False
+        val_types = set(map(type, obj.values()))
+        if val_types <= _MSGPACK_EXACT_SCALARS:
+            return True
+        if not (val_types <= _MSGPACK_EXACT_SCALARS_AND_CONTAINERS):
+            return False
+        next_depth = _depth + 1
+        return all(
+            _is_msgpack_pure(v, next_depth)
+            for v in obj.values()
+            if type(v) is list or type(v) is dict
+        )
+    return False
+
+
+def _decimal_to_ext(obj: Decimal) -> msgspec.msgpack.Ext:
+    return msgspec.msgpack.Ext(_EXT_DECIMAL, str(obj).encode("ascii"))
+
+
+def _msgpack_dec_hook(code: int, data: memoryview) -> Any:
+    if code == _EXT_DECIMAL:
+        return Decimal(bytes(data).decode("ascii"))
+    raise NotImplementedError(f"Unsupported msgpack ext code: {code}")
+
+
+# Thread-local Encoder/Decoder instances preserve exact Decimal scale/type via Ext(1)
+# (msgspec's default encodes Decimal as a plain str without calling enc_hook).
+_MSGPACK_TLS = threading.local()
+
+
+def _get_msgpack_codecs() -> tuple[
+    msgspec.msgpack.Encoder,
+    msgspec.msgpack.Encoder,
+    msgspec.msgpack.Decoder[Any],
+]:
+    codecs = getattr(_MSGPACK_TLS, "codecs", None)
+    if codecs is None:
+        codecs = (
+            msgspec.msgpack.Encoder(decimal_format=_decimal_to_ext),
+            msgspec.msgpack.Encoder(decimal_format=_decimal_to_ext, order="deterministic"),
+            msgspec.msgpack.Decoder(ext_hook=_msgpack_dec_hook),
+        )
+        _MSGPACK_TLS.codecs = codecs
+    return codecs
 
 
 @runtime_checkable
@@ -44,7 +135,7 @@ class StepCache(Protocol):
     def put(self, key: str, blob: bytes) -> None: ...
 
 
-DEFAULT_MAX_CAS_BYTES: int = 256 * 1024 * 1024  # 256 MiB per-analysis LRU cap
+DEFAULT_MAX_CAS_BYTES: int = 512 * 1024 * 1024  # 512 MiB per-analysis LRU cap
 
 
 class LocalDiskCas:
@@ -83,11 +174,22 @@ class LocalDiskCas:
     def put(self, key: str, blob: bytes) -> None:
         target = self._path_for(key)
         if target.exists():
-            try:
-                os.utime(target, None)
-            except OSError:
-                pass
-            return  # Content-addressed: immutable once written.
+            allow_overwrite = False
+            if skip_tombstone_reason(blob) is None:
+                try:
+                    st = target.stat()
+                    if st.st_size <= 8:
+                        existing = target.read_bytes()
+                        if skip_tombstone_reason(existing) is not None:
+                            allow_overwrite = True
+                except OSError:
+                    pass
+            if not allow_overwrite:
+                try:
+                    os.utime(target, None)
+                except OSError:
+                    pass
+                return  # Content-addressed: immutable once written (except upgrading skip tombstones).
         fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", dir=str(self.root))
         try:
             with os.fdopen(fd, "wb") as f:
@@ -135,26 +237,17 @@ class LocalDiskCas:
                 pass
 
 
-def _is_msgpack_native(obj: Any) -> bool:
-    if isinstance(obj, _PRIMITIVE_TYPES):
-        return True
-    if isinstance(obj, (list, tuple)):
-        return all(_is_msgpack_native(x) for x in obj)
-    if isinstance(obj, dict):
-        return all(isinstance(k, str) and _is_msgpack_native(v) for k, v in obj.items())
-    return False
-
-
 def _encode_pydantic_payload(model: BaseModel) -> bytes:
     """Serialize a Pydantic model to MessagePack, preserving IEEE NaN/Inf via python mode."""
     cls = type(model)
+    enc, _, _ = _get_msgpack_codecs()
     try:
-        return msgspec.msgpack.encode(
+        return enc.encode(
             [cls.__module__, cls.__qualname__, model.model_dump(mode="python")]
         )
     except TypeError:
         # Fallback for rich Python types (e.g. Path, UUID, Enum) that need JSON-mode coercion.
-        return msgspec.msgpack.encode(
+        return enc.encode(
             [cls.__module__, cls.__qualname__, model.model_dump(mode="json")]
         )
 
@@ -166,28 +259,46 @@ def encode_value(value: Any) -> tuple[bytes, str]:
         value.write_ipc(buf, compression="lz4")
         return _MAGIC + bytes([_TAG_POLARS_ARROW]) + buf.getvalue(), "polars_arrow_lz4"
 
+    if isinstance(value, pl.Series) and value.dtype != pl.Object:
+        buf = io.BytesIO()
+        pl.DataFrame({value.name: value}).write_ipc(buf, compression="lz4")
+        return _MAGIC + bytes([_TAG_POLARS_SERIES]) + buf.getvalue(), "polars_series_arrow_lz4"
+
     if isinstance(value, np.ndarray) and value.dtype != object:
         buf = io.BytesIO()
         np.save(buf, value, allow_pickle=False)
         raw = buf.getvalue()
-        payload = _ZSTD_COMPRESSOR.compress(raw) if len(raw) > 4096 else raw
+        payload = _ZSTD_FAST_COMPRESSOR.compress(raw) if len(raw) > 4096 else raw
         flag = b"\x01" if len(raw) > 4096 else b"\x00"
         return _MAGIC + bytes([_TAG_NUMPY_NPY]) + flag + payload, "numpy_npy"
 
     if isinstance(value, BaseModel):
-        header = _encode_pydantic_payload(value)
-        compressed = _ZSTD_COMPRESSOR.compress(header)
-        return _MAGIC + bytes([_TAG_PYDANTIC_MSGPACK]) + compressed, "pydantic_msgpack_zstd"
+        try:
+            header = _encode_pydantic_payload(value)
+            compressed = _ZSTD_COMPRESSOR.compress(header)
+            return _MAGIC + bytes([_TAG_PYDANTIC_MSGPACK]) + compressed, "pydantic_msgpack_zstd"
+        except OverflowError:
+            pass
 
-    if _is_msgpack_native(value) and not isinstance(value, tuple):
-        raw = msgspec.msgpack.encode(value)
-        compressed = _ZSTD_COMPRESSOR.compress(raw) if len(raw) > 512 else raw
-        flag = b"\x01" if len(raw) > 512 else b"\x00"
-        return _MAGIC + bytes([_TAG_MSGPACK]) + flag + compressed, "msgpack"
+    if _is_msgpack_pure(value):
+        enc, _, _ = _get_msgpack_codecs()
+        try:
+            raw = enc.encode(value)
+            if len(raw) > 512:
+                comp = _ZSTD_BULK_COMPRESSOR if len(raw) > 65536 else _ZSTD_COMPRESSOR
+                compressed = comp.compress(raw)
+                flag = b"\x01"
+            else:
+                compressed = raw
+                flag = b"\x00"
+            return _MAGIC + bytes([_TAG_MSGPACK]) + flag + compressed, "msgpack"
+        except (TypeError, OverflowError):
+            pass
 
     # Fallback: pickle protocol 5 + zstd (Python's equivalent of R's qs2).
     raw = pickle.dumps(value, protocol=5)
-    compressed = _ZSTD_COMPRESSOR.compress(raw)
+    comp = _ZSTD_BULK_COMPRESSOR if len(raw) > 65536 else _ZSTD_COMPRESSOR
+    compressed = comp.compress(raw)
     return _MAGIC + bytes([_TAG_PICKLE5_ZSTD]) + compressed, "pickle5_zstd"
 
 
@@ -199,8 +310,14 @@ def decode_value(blob: bytes) -> Any:
     tag = blob[len(_MAGIC)]
     body = blob[len(_MAGIC) + 1 :]
 
+    if tag == _TAG_SKIP_TOMBSTONE:
+        raise ValueError("Cannot decode CAS skip tombstone")
+
     if tag == _TAG_POLARS_ARROW:
         return pl.read_ipc(io.BytesIO(body))
+
+    if tag == _TAG_POLARS_SERIES:
+        return pl.read_ipc(io.BytesIO(body)).to_series(0)
 
     if tag == _TAG_LEGACY_PYARROW_ARROW:
         raise ValueError("Legacy PyArrow CAS blob codec is no longer supported (pyarrow was removed)")
@@ -212,7 +329,8 @@ def decode_value(blob: bytes) -> Any:
 
     if tag == _TAG_PYDANTIC_MSGPACK:
         raw = _ZSTD_DECOMPRESSOR.decompress(body)
-        mod_name, qualname, data = msgspec.msgpack.decode(raw)
+        _, _, dec = _get_msgpack_codecs()
+        mod_name, qualname, data = dec.decode(raw)
         mod = importlib.import_module(mod_name)
         cls: Any = mod
         for attr in qualname.split("."):
@@ -222,7 +340,8 @@ def decode_value(blob: bytes) -> Any:
     if tag == _TAG_MSGPACK:
         compressed = body[0] == 1
         raw = _ZSTD_DECOMPRESSOR.decompress(body[1:]) if compressed else body[1:]
-        return msgspec.msgpack.decode(raw)
+        _, _, dec = _get_msgpack_codecs()
+        return dec.decode(raw)
 
     if tag == _TAG_PICKLE5_ZSTD:
         raw = _ZSTD_DECOMPRESSOR.decompress(body)
@@ -257,11 +376,51 @@ def _update_arg_hash(
         h.update(b"\x00")
         return
 
-    if isinstance(obj, _PRIMITIVE_TYPES):
-        h.update(f"PRIM:{type(obj).__name__}:".encode("ascii"))
-        h.update(msgspec.msgpack.encode(obj))
+    if isinstance(obj, Decimal):
+        h.update(b"DEC:")
+        h.update(str(obj).encode("ascii"))
         h.update(b"\x00")
         return
+
+    if isinstance(obj, _PRIMITIVE_TYPES):
+        h.update(f"PRIM:{type(obj).__name__}:".encode("ascii"))
+        try:
+            h.update(msgspec.msgpack.encode(obj))
+        except OverflowError:
+            # Handle arbitrary-width integers (e.g. int128) outside msgpack's 64-bit range.
+            byte_len = (obj.bit_length() + 8) // 8
+            h.update(b"BIGINT:")
+            h.update(obj.to_bytes(byte_len, "little", signed=True))
+        h.update(b"\x00")
+        return
+
+    if isinstance(obj, (list, dict)):
+        is_list = isinstance(obj, list)
+        children = obj if is_list else obj.values()
+        has_direct_step_ref = (
+            bool(value_keys)
+            and len(obj) <= 64
+            and any(
+                (t := value_keys.get(id(c))) is not None and t[0] is c
+                for c in children
+            )
+        )
+        if not has_direct_step_ref and _is_msgpack_pure(obj):
+            _, det_enc, _ = _get_msgpack_codecs()
+            try:
+                raw_mp = det_enc.encode(obj)
+                h.update(b"MP_LIST:" if is_list else b"MP_DICT:")
+                h.update(raw_mp)
+                h.update(b"\x00")
+                return
+            except OverflowError:
+                if is_list and all(type(x) is int for x in obj):
+                    h.update(b"BIGINT_LIST:")
+                    h.update(pickle.dumps(obj, protocol=5))
+                    h.update(b"\x00")
+                    return
+            except TypeError:
+                pass
 
     if isinstance(obj, (list, tuple)):
         h.update(f"SEQ:{type(obj).__name__}:{len(obj)}[".encode("ascii"))
@@ -289,6 +448,14 @@ def _update_arg_hash(
         buf = io.BytesIO()
         obj.write_ipc(buf, compression="uncompressed")
         h.update(b"PL:")
+        h.update(buf.getvalue())
+        h.update(b"\x00")
+        return
+
+    if isinstance(obj, pl.Series) and obj.dtype != pl.Object:
+        buf = io.BytesIO()
+        pl.DataFrame({obj.name: obj}).write_ipc(buf, compression="uncompressed")
+        h.update(b"PLS:")
         h.update(buf.getvalue())
         h.update(b"\x00")
         return

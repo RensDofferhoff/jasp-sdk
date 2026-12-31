@@ -15,6 +15,7 @@ import json
 import math
 import os
 import pdb
+import queue
 import re
 import signal
 import struct
@@ -936,6 +937,7 @@ def run_worker(
     executing = threading.Event()
     active_cancel_lock = threading.Lock()
     active_cancel_ref: list[threading.Event | None] = [None]
+    active_work_id_ref: list[str | None] = [None]
 
     def _cancel_active_work() -> None:
         with active_cancel_lock:
@@ -1061,12 +1063,62 @@ def run_worker(
     try:
         with pynng.Pair1(dial=channel_url, send_timeout=5000, recv_timeout=250) as sock:
             sock.recv_max_size = 0
+            inbox: queue.Queue[dict[str, Any] | None] = queue.Queue()
 
             def _on_pipe_remove(_pipe: Any) -> None:
                 pipe_closed.set()
                 _cancel_active_work()
+                inbox.put(None)
 
             sock.add_post_pipe_remove_cb(_on_pipe_remove)
+
+            # Single persistent reader thread owns sock.recv() for the life of the socket,
+            # giving < 1 ms cooperative abort latency with zero per-run thread spawn or join stall.
+            def _reader_loop() -> None:
+                while not pipe_closed.is_set() and not stop_requested.is_set():
+                    try:
+                        raw_in = sock.recv()
+                    except pynng.Timeout:
+                        continue
+                    except pynng.Closed:
+                        pipe_closed.set()
+                        _cancel_active_work()
+                        break
+                    except Exception as exc:
+                        if not pipe_closed.is_set() and not stop_requested.is_set():
+                            print(f"{log_prefix} recv error ({exc}); exiting", flush=True)
+                        pipe_closed.set()
+                        _cancel_active_work()
+                        break
+
+                    try:
+                        msg_in, _ = unpack_frame(raw_in)
+                    except Exception as exc:
+                        print(f"{log_prefix} WARN: bad frame: {exc}", file=sys.stderr, flush=True)
+                        continue
+
+                    if msg_in.get("type") == "abort":
+                        abort_wid = str(msg_in.get("work_id") or "")
+                        matched = False
+                        with active_cancel_lock:
+                            if active_work_id_ref[0] == abort_wid and active_cancel_ref[0] is not None:
+                                active_cancel_ref[0].set()
+                                matched = True
+                        if matched:
+                            print(f"{log_prefix} abort received for work_id={abort_wid}", flush=True)
+                        else:
+                            inbox.put(msg_in)
+                        continue
+
+                    inbox.put(msg_in)
+                inbox.put(None)
+
+            reader_thread = threading.Thread(
+                target=_reader_loop,
+                name="jasp-pair-reader",
+                daemon=True,
+            )
+            reader_thread.start()
 
             def send_envelope(msg: dict[str, Any]) -> None:
                 frame = pack_frame(msg)
@@ -1090,16 +1142,16 @@ def run_worker(
                     # While idle with no queued work, incrementally pre-warm the shared plotting
                     # and stats core (`jasp_graphs` -> numpy+altair, `scipy.stats`) so the user's
                     # first analysis does not pay shared library import latency.
-                    sock.recv_timeout = 20 if prewarm_queue else 250
                     work: dict[str, Any] | None = None
                     while not stop_requested.is_set() and not pipe_closed.is_set():
                         if has_idle_limit and (time.monotonic() - last_work_time) > float(idle_timeout_s):  # type: ignore[arg-type]
                             print(f"{log_prefix} idle timeout reached; detaching", flush=True)
                             stop_requested.set()
                             break
+                        poll_timeout = 0.02 if prewarm_queue else 0.25
                         try:
-                            raw = sock.recv()
-                        except pynng.Timeout:
+                            msg = inbox.get(timeout=poll_timeout)
+                        except queue.Empty:
                             if prewarm_queue:
                                 target = prewarm_queue.pop(0)
                                 if target not in sys.modules:
@@ -1113,26 +1165,15 @@ def run_worker(
                                         )
                                     except Exception:
                                         pass
-                                if not prewarm_queue:
-                                    sock.recv_timeout = 250
                             continue
-                        except pynng.Closed:
-                            pipe_closed.set()
-                            break
                         except KeyboardInterrupt:
                             print(f"\n{log_prefix} interrupted; detaching cleanly", flush=True)
                             stop_requested.set()
                             break
-                        except Exception as exc:
-                            print(f"{log_prefix} recv error ({exc}); exiting", flush=True)
+
+                        if msg is None:
                             pipe_closed.set()
                             break
-
-                        try:
-                            msg, _ = unpack_frame(raw)
-                        except Exception as exc:
-                            print(f"{log_prefix} WARN: bad frame: {exc}", file=sys.stderr, flush=True)
-                            continue
 
                         mtype = msg.get("type", "")
                         if mtype == "work":
@@ -1196,7 +1237,6 @@ def run_worker(
                     t0 = time.perf_counter()
 
                     cancel_event = threading.Event()
-                    work_done = threading.Event()
 
                     def on_progress(ev: ProgressEvent) -> None:
                         if cancel_event.is_set():
@@ -1245,37 +1285,10 @@ def run_worker(
                         except Exception:
                             pass
 
-                    # Background abort-watcher polls the PAIR socket exclusively while the main
-                    # thread executes the analysis (so breakpoints/pdb/IDE debuggers run on the
-                    # main thread with < 50 ms cooperative abort latency).
-                    def _watch_abort() -> None:
-                        while not work_done.is_set() and not pipe_closed.is_set():
-                            if stop_requested.is_set():
-                                cancel_event.set()
-                                break
-                            try:
-                                raw_in = sock.recv()
-                                msg_in, _ = unpack_frame(raw_in)
-                                if msg_in.get("type") == "abort" and str(msg_in.get("work_id") or "") == work_id:
-                                    print(f"{log_prefix} abort received for work_id={work_id}", flush=True)
-                                    cancel_event.set()
-                            except pynng.Timeout:
-                                continue
-                            except pynng.Closed:
-                                pipe_closed.set()
-                                cancel_event.set()
-                                break
-                            except Exception:
-                                continue
-                        if pipe_closed.is_set() or stop_requested.is_set():
-                            cancel_event.set()
-
-                    sock.recv_timeout = 50
                     with active_cancel_lock:
+                        active_work_id_ref[0] = work_id
                         active_cancel_ref[0] = cancel_event
                     executing.set()
-                    abort_watcher = threading.Thread(target=_watch_abort, daemon=True)
-                    abort_watcher.start()
 
                     stats: StepStats | None = None
                     data_outputs: dict[str, Any] | None = None
@@ -1308,12 +1321,10 @@ def run_worker(
                             str((work.get("payload") or {}).get("module_version") or ""),
                         )
                     finally:
-                        work_done.set()
-                        abort_watcher.join(timeout=2.0)
                         executing.clear()
                         with active_cancel_lock:
+                            active_work_id_ref[0] = None
                             active_cancel_ref[0] = None
-                        sock.recv_timeout = 250
 
                     if pipe_closed.is_set():
                         print(f"{log_prefix} orchestrator pipe closed during work_id={work_id}; exiting", flush=True)
@@ -1380,6 +1391,7 @@ def run_worker(
                     pipe_closed.wait(timeout=0.15)
                 except Exception:
                     pass
+        reader_thread.join(timeout=1.0)
     finally:
         worker_exiting.set()
         if installed_signals and threading.current_thread() is threading.main_thread():

@@ -1467,3 +1467,134 @@ def test_worker_idle_prewarm_imports_targets_and_ignores_missing(
     assert not server_errors, f"Server errors: {server_errors}"
     assert done_evt.is_set()
     assert imported == ["_jasp_fake_prewarm_ok", "_jasp_fake_prewarm_missing"]
+
+
+def test_worker_fast_roundtrip_and_prompt_abort() -> None:
+    import time
+    import uuid
+
+    tag = uuid.uuid4().hex
+    ctrl_url = f"inproc://jasp-fast-ctrl-{tag}"
+    chan_url = f"inproc://jasp-fast-chan-{tag}"
+    started_long = threading.Event()
+    server_errors: list[Exception] = []
+    timings_ms: list[float] = []
+    abort_elapsed_ms: list[float] = []
+
+    @jasp.analysis("Trivial")
+    def trivial(data: jasp.Dataset, opts: dict[str, Any]) -> jasp.Report:
+        return jasp.Report()
+
+    @jasp.analysis("Cancellable")
+    def cancellable(data: jasp.Dataset, opts: dict[str, Any]) -> jasp.Report:
+        started_long.set()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            jasp.check_cancelled()
+            time.sleep(0.002)
+        return jasp.Report()
+
+    mod = jasp.JaspModule(
+        name="FastLatencyDemo",
+        version="0.1.0",
+        analyses={"Trivial": trivial, "Cancellable": cancellable},
+    )
+
+    def mock_orch() -> None:
+        try:
+            with pynng.Rep0(listen=ctrl_url, recv_timeout=5000, send_timeout=5000) as rep, pynng.Pair1(
+                listen=chan_url, recv_timeout=5000, send_timeout=5000
+            ) as pair:
+                _reg, _ = unpack_frame(rep.recv())
+                rep.send(
+                    pack_frame(
+                        {
+                            "v": 1,
+                            "type": "register_ack",
+                            "ok": True,
+                            "runner_id": "r-fast-1",
+                            "channel_url": chan_url,
+                        }
+                    )
+                )
+
+                # Run 3 trivial requests; verify warm round-trips stay well under 30 ms
+                # (previously floored at ~50 ms by abort_watcher.join()).
+                for i in range(3):
+                    act, _ = unpack_frame(pair.recv())
+                    assert act["type"] == "activity"
+                    t0 = time.perf_counter()
+                    pair.send(
+                        pack_frame(
+                            {
+                                "v": 1,
+                                "id": f"w-{i}",
+                                "type": "work",
+                                "work_id": f"wk-{i}",
+                                "revision": 1,
+                                "session_id": "s1",
+                                "kind": "analysis_ng",
+                                "payload": {
+                                    "module": "FastLatencyDemo",
+                                    "analysis": "Trivial",
+                                    "options": {},
+                                },
+                            }
+                        )
+                    )
+                    res, _ = unpack_frame(pair.recv())
+                    timings_ms.append((time.perf_counter() - t0) * 1000.0)
+                    assert res["type"] == "result"
+                    assert res["status"] == "complete"
+
+                # Mid-run abort must interrupt quickly without a 50 ms shutdown stall.
+                act, _ = unpack_frame(pair.recv())
+                assert act["type"] == "activity"
+                pair.send(
+                    pack_frame(
+                        {
+                            "v": 1,
+                            "id": "w-abort",
+                            "type": "work",
+                            "work_id": "wk-abort",
+                            "revision": 1,
+                            "session_id": "s1",
+                            "kind": "analysis_ng",
+                            "payload": {
+                                "module": "FastLatencyDemo",
+                                "analysis": "Cancellable",
+                                "options": {},
+                            },
+                        }
+                    )
+                )
+                assert started_long.wait(timeout=2.0)
+                t_abort = time.perf_counter()
+                pair.send(pack_frame({"v": 1, "id": "ab-1", "type": "abort", "work_id": "wk-abort"}))
+                res_ab, _ = unpack_frame(pair.recv())
+                abort_elapsed_ms.append((time.perf_counter() - t_abort) * 1000.0)
+                assert res_ab["type"] == "result"
+                assert res_ab["status"] == "aborted"
+        except Exception as exc:
+            server_errors.append(exc)
+
+    srv = threading.Thread(target=mock_orch, daemon=True)
+    srv.start()
+    wrk = threading.Thread(
+        target=lambda: run_worker(
+            ctrl_url,
+            dev=False,
+            modules={"FastLatencyDemo": mod},
+            idle_timeout_s=5.0,
+            prewarm=False,
+        ),
+        daemon=True,
+    )
+    wrk.start()
+    srv.join(timeout=5.0)
+    wrk.join(timeout=5.0)
+
+    assert not server_errors, f"Server errors: {server_errors}"
+    assert len(timings_ms) == 3
+    assert min(timings_ms[1:]) < 30.0, f"Expected < 30 ms warm round-trip, got {timings_ms}"
+    assert abort_elapsed_ms and abort_elapsed_ms[0] < 100.0, f"Slow abort: {abort_elapsed_ms}"
