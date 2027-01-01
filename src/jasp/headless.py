@@ -120,7 +120,7 @@ def resolve_headless_binaries(
     # Search upward from cwd for jasp-desktop build trees.
     cwd = Path.cwd().resolve()
     for root in (cwd, *cwd.parents[:4]):
-        for rel in ("build-headless/Desktop", "build-headless", "build/Desktop"):
+        for rel in ("build-headless/Desktop", "build-headless", "build/Desktop", "build"):
             p = root / rel
             if p.is_dir():
                 candidates.append(p)
@@ -468,6 +468,8 @@ class HeadlessSession:
         self._rpc_id: int = 0
         self._loaded_data_path: str | None = None
         self.expected_modules: dict[str, Path] = {}
+        self.orch_url: str = ""
+        self.worker_url: str = ""
 
     def __enter__(self) -> "HeadlessSession":
         for mp in self.module_paths:
@@ -476,8 +478,20 @@ class HeadlessSession:
                 self.expected_modules[mod_name] = mp
 
         self._tmp_dir = tempfile.mkdtemp(prefix="jasp_headless_test_")
-        orch_url = f"ipc://{self._tmp_dir}/orch.sock"
-        worker_url = f"ipc://{self._tmp_dir}/worker.sock"
+        orch_port = 0
+        worker_port = 0
+        if os.name == "nt":
+            orch_port = _find_free_port()
+            worker_port = _find_free_port()
+            while worker_port == orch_port:
+                worker_port = _find_free_port()
+            orch_url = f"tcp://127.0.0.1:{orch_port}"
+            worker_url = f"tcp://127.0.0.1:{worker_port}"
+        else:
+            orch_url = f"ipc://{self._tmp_dir}/orch.sock"
+            worker_url = f"ipc://{self._tmp_dir}/worker.sock"
+        self.orch_url = orch_url
+        self.worker_url = worker_url
         empty_mods = os.path.join(self._tmp_dir, "empty_mods")
         xdg_data = os.path.join(self._tmp_dir, "xdg_data")
         os.makedirs(empty_mods, exist_ok=True)
@@ -501,23 +515,39 @@ class HeadlessSession:
         def _spawn(name: str, argv: list[str]) -> subprocess.Popen[bytes]:
             lf = open(os.path.join(self._tmp_dir or ".", f"{name}.log"), "wb")
             self._log_files.append(lf)
+            popen_kwargs: dict[str, Any] = {}
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            else:
+                popen_kwargs["start_new_session"] = True
             proc = subprocess.Popen(
                 argv,
                 env=env,
                 stdout=lf,
                 stderr=subprocess.STDOUT,
-                start_new_session=True,
+                **popen_kwargs,
             )
             self._procs.append((name, proc))
             return proc
 
+        def _tcp_ready(port: int) -> bool:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    return True
+            except OSError:
+                return False
+
+        def _orch_ready() -> bool:
+            if os.name == "nt":
+                return _tcp_ready(orch_port) and _tcp_ready(worker_port)
+            return os.path.exists(f"{self._tmp_dir}/orch.sock") and os.path.exists(
+                f"{self._tmp_dir}/worker.sock"
+            )
+
         try:
             p_orch = _spawn("orchestrator", [str(self.binaries.orchestrator_bin)])
             t0 = time.time()
-            while not (
-                os.path.exists(f"{self._tmp_dir}/orch.sock")
-                and os.path.exists(f"{self._tmp_dir}/worker.sock")
-            ):
+            while not _orch_ready():
                 if p_orch.poll() is not None:
                     raise HeadlessError(
                         f"jasp-orchestrator exited ({p_orch.returncode}):\n{self.read_log('orchestrator')}"
@@ -526,10 +556,12 @@ class HeadlessSession:
                     raise HeadlessError(f"jasp-orchestrator socket timeout:\n{self.read_log('orchestrator')}")
                 time.sleep(0.05)
 
-            dev_argv = [self.python_bin, "-m", "jasp.dev", "--url", worker_url]
-            for mp in self.module_paths:
-                dev_argv.extend(["--path", str(mp)])
-            p_dev = _spawn("jasp-dev", dev_argv)
+            p_dev: subprocess.Popen[bytes] | None = None
+            if self.module_paths:
+                dev_argv = [self.python_bin, "-m", "jasp.dev", "--url", worker_url]
+                for mp in self.module_paths:
+                    dev_argv.extend(["--path", str(mp)])
+                p_dev = _spawn("jasp-dev", dev_argv)
 
             p_fe = _spawn("JASPHeadless", [str(self.binaries.headless_bin), f"--rpcPort={self._rpc_port}"])
             t1 = time.time()
@@ -552,7 +584,7 @@ class HeadlessSession:
             t2 = time.time()
             seen: set[str] = set()
             while expected and time.time() - t2 < self.startup_timeout_s:
-                if p_dev.poll() is not None:
+                if p_dev is not None and p_dev.poll() is not None:
                     raise HeadlessError(
                         f"jasp-dev exited ({p_dev.returncode}):\n{self.read_log('jasp-dev')}"
                     )
