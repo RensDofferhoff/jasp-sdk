@@ -511,6 +511,8 @@ class HeadlessSession:
                 "XDG_DATA_HOME": xdg_data,
             }
         )
+        if os.name == "nt":
+            env.setdefault("JASP_ORCH_SANDBOX", "off")
 
         def _spawn(name: str, argv: list[str]) -> subprocess.Popen[bytes]:
             lf = open(os.path.join(self._tmp_dir or ".", f"{name}.log"), "wb")
