@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextvars
 import functools
 import inspect
+import os
 import sys
 import threading
 import time
@@ -214,6 +215,24 @@ _current_ctx: contextvars.ContextVar[RunContext | None] = contextvars.ContextVar
 
 def current_context() -> RunContext | None:
     return _current_ctx.get()
+
+
+def max_threads() -> int:
+    """Return the effective maximum worker thread count for parallel kernels.
+
+    Reads ``JASP_MAX_THREADS`` from the environment; if set to a positive integer ``n``,
+    returns ``min(n, os.cpu_count() or 1)``. Otherwise returns ``os.cpu_count() or 1``.
+    """
+    logical = os.cpu_count() or 1
+    raw = os.environ.get("JASP_MAX_THREADS", "").strip()
+    if raw:
+        try:
+            n = int(raw)
+        except ValueError:
+            return logical
+        if n >= 1:
+            return min(n, logical)
+    return logical
 
 
 def _register_value_keys(
